@@ -3,6 +3,23 @@
 Keep a section short: what an operator or player would notice, a few bullets at
 most. The reasoning behind a change belongs in its commit message, not here.
 
+## v1.0.4
+
+- **Fixed deadlocks and crashes under load.** AutoModeration kicks and AI
+  traffic TCP sends can no longer self-deadlock, and edge-case crashes in
+  lobby registration, RaceChallenge countdowns, WeatherFX time stepping and
+  live configuration are fixed.
+- **Session, booking and AI traffic fixes.** Stale race-over/result-screen
+  timers no longer cut restarted or repeated sessions short, `/restart_session`
+  clears abandoned laps, booking endpoints reject empty GUIDs and canonicalise
+  car models so Linux checksums cannot be bypassed, and AI traffic now weights
+  all players evenly and keeps one car when despawning overlapping duplicates.
+- **Protocol, RCON and HTTP hardening.** Long RCON replies split into multiple
+  packets instead of being dropped, `AUTH_PLUGIN_ADDRESS` percent-encodes
+  passwords, `ReportPlugin` enforces its cooldown and concurrency cap before
+  buffering uploads, content zips skip symlinks, and truncated UDP/TCP packets
+  are discarded cleanly.
+
 ## v1.0.3
 
 - **Busy servers use less CPU:** a 64-player race now takes about 9% of a
