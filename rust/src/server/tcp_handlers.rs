@@ -67,13 +67,13 @@ impl Server {
         }
 
         // EnablePlugins' filters (WordFilterPlugin) may drop it.
-        if !is_csp_chat(&msg) && !self.plugins_allow_chat(client, &msg) {
+        if !csp_chat && !self.plugins_allow_chat(client, &msg) {
             return;
         }
 
         // CSP exchanges data as chat lines, several a second while it is
         // active, so they are logged only at debug level.
-        if is_csp_chat(&msg) {
+        if csp_chat {
             tracing::debug!(car = client.session_id(), name = client.name(), msg = %msg, "chat");
         } else {
             tracing::info!(car = client.session_id(), name = client.name(), msg = %msg, "chat");
@@ -136,6 +136,9 @@ impl Server {
     pub(crate) fn handle_p2p(&self, client: &Client, r: &mut Reader) {
         let count = r.i16();
         let active = r.bool();
+        if r.overflowed() {
+            return;
+        }
         let id = client.session_id();
         let car = &self.entry_cars[usize::from(id)];
 
@@ -160,6 +163,9 @@ impl Server {
     /// snapshot reports the stored value.
     pub(crate) fn handle_mandatory_pit(&self, client: &Client, r: &mut Reader) {
         let done = r.bool();
+        if r.overflowed() {
+            return;
+        }
         let id = client.session_id();
         self.entry_cars[usize::from(id)].update(|s| s.mandatory_pit_done = done);
         let mut w = Writer::with_id(proto::MANDATORY_PIT_UPDATE);
@@ -186,6 +192,9 @@ impl Server {
         for level in damage.iter_mut() {
             *level = r.f32();
         }
+        if r.overflowed() {
+            return;
+        }
         let id = client.session_id();
         self.entry_cars[usize::from(id)].update(|s| s.damage = damage);
 
@@ -203,6 +212,9 @@ impl Server {
         let split_index = r.u8();
         let split_time = r.u32();
         let cuts = r.u8();
+        if r.overflowed() {
+            return;
+        }
         let id = client.session_id();
         let mut w = Writer::with_id(proto::SECTOR_SPLIT);
         w.u8(id);
@@ -223,6 +235,9 @@ impl Server {
         }
         let cuts = r.u8();
         let num_lap = r.u8();
+        if r.overflowed() {
+            return;
+        }
 
         let id = client.session_id();
         let car = Arc::clone(&self.entry_cars[usize::from(id)]);

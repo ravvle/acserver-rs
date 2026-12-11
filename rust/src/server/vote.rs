@@ -162,6 +162,7 @@ impl Server {
 
         // Decided only at expiry (`expire_stale_vote`), as in vanilla's StepVote.
         let snapshot = vote.clone();
+        drop(votes);
         self.broadcast_vote_state(&snapshot, now);
     }
 

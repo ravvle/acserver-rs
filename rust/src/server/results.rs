@@ -68,7 +68,7 @@ impl ResultsRecorder {
         }
     }
 
-    fn drain(&self) -> (Vec<Lap>, Vec<Event>) {
+    pub(crate) fn drain(&self) -> (Vec<Lap>, Vec<Event>) {
         let mut inner = self.inner.lock();
         inner.per_car.clear();
         (
@@ -136,8 +136,14 @@ impl Server {
         let car = &self.entry_cars[usize::from(client.session_id())];
         let car_id = i64::from(client.session_id());
         self.recorder.add_lap(car_id, || {
-            let (car_model, ballast_kg, restrictor) =
-                car.read(|s| (s.model.clone(), s.ballast, s.restrictor));
+            let (car_model, ballast_kg, restrictor, tyre) = car.read(|s| {
+                (
+                    s.model.clone(),
+                    s.ballast,
+                    s.restrictor,
+                    String::from_utf8_lossy(s.tyre_compound.as_bytes()).into_owned(),
+                )
+            });
             let id = client.identity();
             Lap {
                 car_id,
@@ -146,7 +152,7 @@ impl Server {
                 car_model,
                 lap_time,
                 sectors: Some(sectors),
-                tyre: String::new(),
+                tyre,
                 ballast_kg,
                 restrictor,
                 cuts: i64::from(cuts),

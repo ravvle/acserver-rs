@@ -56,6 +56,9 @@ pub async fn run(server: Arc<Server>) -> anyhow::Result<()> {
 /// body and two NULs.
 type Packets = Framed<TcpStream, LengthDelimitedCodec>;
 
+/// Maximum UTF-8 bytes per RCON response packet (4096 frame max minus 10 header/NUL bytes).
+const MAX_RCON_BODY: usize = 4086;
+
 async fn handle(server: &Arc<Server>, stream: TcpStream) {
     let addr = stream.peer_addr().ok();
     let mut packets = LengthDelimitedCodec::builder()
@@ -66,12 +69,26 @@ async fn handle(server: &Arc<Server>, stream: TcpStream) {
     let mut authed = false;
     loop {
         let packet = if authed {
-            // Authenticated consoles may idle.
-            read_packet(&mut packets).await
+            // Authenticated consoles may idle, but must still exit on shutdown.
+            match server
+                .shutdown
+                .run_until_cancelled(read_packet(&mut packets))
+                .await
+            {
+                Some(packet) => packet,
+                None => return,
+            }
         } else {
-            match tokio::time::timeout(AUTH_TIMEOUT, read_packet(&mut packets)).await {
-                Ok(packet) => packet,
-                Err(_) => return,
+            match server
+                .shutdown
+                .run_until_cancelled(tokio::time::timeout(
+                    AUTH_TIMEOUT,
+                    read_packet(&mut packets),
+                ))
+                .await
+            {
+                Some(Ok(packet)) => packet,
+                _ => return,
             }
         };
         let Some((request_id, kind, body)) = packet else {
@@ -85,18 +102,22 @@ async fn handle(server: &Arc<Server>, stream: TcpStream) {
             if !password.is_empty() && secret_equal(&body, password) {
                 authed = true;
                 tracing::info!(?addr, "rcon authenticated");
-                write_packet(&mut packets, request_id, TYPE_AUTH_RESPONSE, "").await;
+                if !write_packet(&mut packets, request_id, TYPE_AUTH_RESPONSE, "").await {
+                    return;
+                }
             } else {
                 // Logged: the connection cap is the only bound on guessing.
                 tracing::warn!(?addr, "rcon authentication failed");
-                write_packet(&mut packets, -1, TYPE_AUTH_RESPONSE, "").await;
+                let _ = write_packet(&mut packets, -1, TYPE_AUTH_RESPONSE, "").await;
                 return;
             }
             continue;
         }
         if kind == TYPE_EXEC_COMMAND {
             let out = server.execute_admin_command("rcon", &body);
-            write_packet(&mut packets, request_id, TYPE_RESPONSE, &out).await;
+            if !write_response(&mut packets, request_id, &out).await {
+                return;
+            }
         }
     }
 }
@@ -116,12 +137,32 @@ async fn read_packet(packets: &mut Packets) -> Option<(i32, i32, String)> {
     Some((request_id, kind, String::from_utf8_lossy(body).into_owned()))
 }
 
-/// Writes a response.
-async fn write_packet(packets: &mut Packets, request_id: i32, kind: i32, body: &str) {
+/// Writes a possibly multi-packet Source RCON response, splitting at UTF-8
+/// char boundaries so every frame fits within the 4096-byte limit.
+async fn write_response(packets: &mut Packets, request_id: i32, mut body: &str) -> bool {
+    if body.is_empty() {
+        return write_packet(packets, request_id, TYPE_RESPONSE, "").await;
+    }
+    while !body.is_empty() {
+        let end = body.floor_char_boundary(body.len().min(MAX_RCON_BODY));
+        let (chunk, rest) = body.split_at(end);
+        if !write_packet(packets, request_id, TYPE_RESPONSE, chunk).await {
+            return false;
+        }
+        body = rest;
+    }
+    true
+}
+
+/// Writes one framed packet, returning false on transport error.
+async fn write_packet(packets: &mut Packets, request_id: i32, kind: i32, body: &str) -> bool {
     let mut w = Writer::with_capacity(10 + body.len());
     w.i32(request_id);
     w.i32(kind);
     w.raw(body.as_bytes());
     w.raw(&[0, 0]);
-    let _ = packets.send(bytes::Bytes::from(w.into_bytes())).await;
+    packets
+        .send(bytes::Bytes::from(w.into_bytes()))
+        .await
+        .is_ok()
 }

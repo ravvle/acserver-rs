@@ -69,6 +69,7 @@ pub fn load_fixed_setup(base_dir: &Path, file: &str) -> Vec<SetupEntry> {
 
 /// Encodes 0x52 CarSetup.
 pub fn build_car_setup(setup: &[SetupEntry]) -> Vec<u8> {
+    let setup = &setup[..setup.len().min(usize::from(u8::MAX))];
     let mut w = Writer::with_id(proto::CAR_SETUP);
     w.bool(true); // Fixed
     w.u8(setup.len() as u8);

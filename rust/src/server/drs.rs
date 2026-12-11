@@ -57,6 +57,7 @@ pub fn load_drs_zones(root: Option<&Path>, track: &str, track_config: &str) -> V
 
 /// Encodes 0x53 DrsZonesUpdate.
 pub fn build_drs_zones(zones: &[DrsZone]) -> Vec<u8> {
+    let zones = &zones[..zones.len().min(usize::from(u8::MAX))];
     let mut w = Writer::with_id(proto::DRS_ZONES_UPDATE);
     w.u8(zones.len() as u8);
     for zone in zones {

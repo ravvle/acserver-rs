@@ -133,126 +133,151 @@ impl AutoModeration {
             .traffic
             .as_ref()
             .map_or(0.0, |t| (t.lane_width() / 2.0 * 1.25).powi(2));
-        let mut watches = self.watches.lock();
-        for client in server.connected_clients() {
-            if client.is_admin()
-                || !client
-                    .has_sent_first_update
-                    .load(std::sync::atomic::Ordering::SeqCst)
-            {
-                continue;
-            }
-            let Some(pos) = server.entry_cars[usize::from(client.session_id())].last_position()
-            else {
-                continue;
-            };
-            let w = &mut watches[usize::from(client.session_id())];
-            let old = w.flags;
-            let speed2 = pos.velocity.length_squared();
-            let on_road = server.traffic.as_ref().and_then(|t| {
-                t.spline()
-                    .world_to_spline(pos.position)
-                    .filter(|(_, d2)| *d2 < lane_radius2)
-                    .map(|(id, _)| t.spline().forward(id).dot(pos.velocity) < 0.0)
-            });
+        let mut kicks: Vec<(Arc<Client>, &'static str)> = Vec::new();
+        let mut warnings: Vec<(Arc<Client>, &'static str)> = Vec::new();
+        let mut flag_packets: Vec<(Arc<Client>, Vec<u8>)> = Vec::new();
+        {
+            let mut watches = self.watches.lock();
+            for client in server.connected_clients() {
+                if client.is_admin()
+                    || !client
+                        .has_sent_first_update
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    continue;
+                }
+                let Some(pos) = server.entry_cars[usize::from(client.session_id())].last_position()
+                else {
+                    continue;
+                };
+                let w = &mut watches[usize::from(client.session_id())];
+                let old = w.flags;
+                let speed2 = pos.velocity.length_squared();
+                let on_road = server.traffic.as_ref().and_then(|t| {
+                    t.spline()
+                        .world_to_spline(pos.position)
+                        .filter(|(_, d2)| *d2 < lane_radius2)
+                        .map(|(id, _)| t.spline().forward(id).dot(pos.velocity) < 0.0)
+                });
 
-            let rule = &self.cfg.no_lights_kick;
-            let fault = rule.enabled
-                && night
-                && pos.status_flags & 0x20 == 0
-                && speed2 > (rule.minimum_speed_kph / 3.6).powi(2);
-            if step(
-                server,
-                &client,
-                rule,
-                fault,
-                &mut w.no_lights,
-                &mut w.no_lights_warned,
-                "It is currently night, please turn on your lights or you will be kicked.",
-                "driving without lights",
-            ) {
-                w.flags |= NO_LIGHTS;
-            } else {
-                w.flags &= !NO_LIGHTS;
-            }
+                let rule = &self.cfg.no_lights_kick;
+                let fault = rule.enabled
+                    && night
+                    && pos.status_flags & 0x20 == 0
+                    && speed2 > (rule.minimum_speed_kph / 3.6).powi(2);
+                match step(rule, fault, &mut w.no_lights, &mut w.no_lights_warned) {
+                    StepOutcome::Clear => w.flags &= !NO_LIGHTS,
+                    StepOutcome::Fault(action) => {
+                        w.flags |= NO_LIGHTS;
+                        match action {
+                            StepAction::None => {}
+                            StepAction::Warn => warnings.push((
+                                Arc::clone(&client),
+                                "It is currently night, please turn on your lights or you will be kicked.",
+                            )),
+                            StepAction::Kick => {
+                                kicks.push((Arc::clone(&client), "driving without lights"))
+                            }
+                        }
+                    }
+                }
 
-            let rule = &self.cfg.wrong_way_kick;
-            let fault = rule.enabled
-                && on_road == Some(true)
-                && speed2 > (rule.minimum_speed_kph / 3.6).powi(2);
-            if step(
-                server,
-                &client,
-                rule,
-                fault,
-                &mut w.wrong_way,
-                &mut w.wrong_way_warned,
-                "You are driving the wrong way! Turn around or you will be kicked.",
-                "driving the wrong way",
-            ) {
-                w.flags |= WRONG_WAY;
-            } else {
-                w.flags &= !WRONG_WAY;
-            }
+                let rule = &self.cfg.wrong_way_kick;
+                let fault = rule.enabled
+                    && on_road == Some(true)
+                    && speed2 > (rule.minimum_speed_kph / 3.6).powi(2);
+                match step(rule, fault, &mut w.wrong_way, &mut w.wrong_way_warned) {
+                    StepOutcome::Clear => w.flags &= !WRONG_WAY,
+                    StepOutcome::Fault(action) => {
+                        w.flags |= WRONG_WAY;
+                        match action {
+                            StepAction::None => {}
+                            StepAction::Warn => warnings.push((
+                                Arc::clone(&client),
+                                "You are driving the wrong way! Turn around or you will be kicked.",
+                            )),
+                            StepAction::Kick => {
+                                kicks.push((Arc::clone(&client), "driving the wrong way"))
+                            }
+                        }
+                    }
+                }
 
-            let rule = &self.cfg.blocking_road_kick;
-            let fault = rule.enabled
-                && on_road.is_some()
-                && speed2 < (rule.maximum_speed_kph / 3.6).powi(2);
-            if step(
-                server,
-                &client,
-                rule,
-                fault,
-                &mut w.blocking,
-                &mut w.blocking_warned,
-                "You are blocking the road! Please move or teleport to pits, or you will be kicked.",
-                "blocking the road",
-            ) {
-                w.flags |= NO_PARKING;
-            } else {
-                w.flags &= !NO_PARKING;
-            }
+                let rule = &self.cfg.blocking_road_kick;
+                let fault = rule.enabled
+                    && on_road.is_some()
+                    && speed2 < (rule.maximum_speed_kph / 3.6).powi(2);
+                match step(rule, fault, &mut w.blocking, &mut w.blocking_warned) {
+                    StepOutcome::Clear => w.flags &= !NO_PARKING,
+                    StepOutcome::Fault(action) => {
+                        w.flags |= NO_PARKING;
+                        match action {
+                            StepAction::None => {}
+                            StepAction::Warn => warnings.push((
+                                Arc::clone(&client),
+                                "You are blocking the road! Please move or teleport to pits, or you will be kicked.",
+                            )),
+                            StepAction::Kick => {
+                                kicks.push((Arc::clone(&client), "blocking the road"))
+                            }
+                        }
+                    }
+                }
 
-            if self.client_messages && client.is_csp() && old != w.flags {
-                let mut m = Writer::with_id(proto::EXTENDED);
-                m.u8(proto::EXT_TCP_CLIENT_MESSAGE);
-                m.u8(proto::SERVER_SESSION_ID);
-                m.u16(proto::CSP_LUA_MESSAGE);
-                m.u32(LUA_AUTO_MODERATION_FLAG);
-                m.u8(w.flags);
-                server.send_tcp(&client, m.bytes());
+                if self.client_messages && client.is_csp() && old != w.flags {
+                    let mut m = Writer::with_id(proto::EXTENDED);
+                    m.u8(proto::EXT_TCP_CLIENT_MESSAGE);
+                    m.u8(proto::SERVER_SESSION_ID);
+                    m.u16(proto::CSP_LUA_MESSAGE);
+                    m.u32(LUA_AUTO_MODERATION_FLAG);
+                    m.u8(w.flags);
+                    flag_packets.push((Arc::clone(&client), m.into_bytes()));
+                }
             }
+        }
+        // Send and kick after releasing `watches`: `kick_for` → `disconnect` →
+        // `on_disconnect` re-acquires `self.watches`.
+        for (client, warning) in warnings {
+            server.send_chat_to(&client, warning);
+        }
+        for (client, packet) in flag_packets {
+            server.send_tcp(&client, &packet);
+        }
+        for (client, reason) in kicks {
+            server.kick_for(&client, reason);
         }
     }
 }
 
+enum StepAction {
+    None,
+    Warn,
+    Kick,
+}
+
+enum StepOutcome {
+    Clear,
+    Fault(StepAction),
+}
+
 /// Counts a second at fault: warns at half the rule's duration, kicks past
-/// it, and resets once the fault is gone. Returns whether it is at fault.
-#[allow(clippy::too_many_arguments)]
-fn step(
-    server: &Server,
-    client: &Arc<Client>,
-    rule: &KickRule,
-    fault: bool,
-    seconds: &mut u32,
-    warned: &mut bool,
-    warning: &str,
-    reason: &str,
-) -> bool {
+/// it, and resets once the fault is gone.
+fn step(rule: &KickRule, fault: bool, seconds: &mut u32, warned: &mut bool) -> StepOutcome {
     if !fault {
         *seconds = 0;
         *warned = false;
-        return false;
+        return StepOutcome::Clear;
     }
     *seconds += 1;
-    if *seconds > rule.duration_seconds {
-        server.kick_for(client, reason);
+    let action = if *seconds > rule.duration_seconds {
+        StepAction::Kick
     } else if !*warned && *seconds > rule.duration_seconds / 2 {
         *warned = true;
-        server.send_chat_to(client, warning);
-    }
-    true
+        StepAction::Warn
+    } else {
+        StepAction::None
+    };
+    StepOutcome::Fault(action)
 }
 
 impl Plugin for AutoModeration {

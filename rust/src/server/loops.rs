@@ -144,6 +144,7 @@ impl Bubble {
 /// slot order. A car whose distance is unknown (it, or `view`, has no
 /// position yet, as for an empty slot) ranks last but gets every update, so
 /// a newcomer's first updates are never thinned out.
+#[cfg(test)]
 pub fn update_position_priorities(
     receiver: u8,
     view: Option<Vec3>,
@@ -152,8 +153,32 @@ pub fn update_position_priorities(
     ai: &[(u8, f32)],
     bubble: Bubble,
 ) {
-    // (id, squared distance if known, outside the bubble) for every other car.
-    let mut others: Vec<(u8, Option<f32>, bool)> = Vec::with_capacity(snaps.len() + ai.len());
+    let mut scratch = Vec::with_capacity(snaps.len() + ai.len());
+    update_position_priorities_with_buf(
+        receiver,
+        view,
+        priorities,
+        snaps,
+        ai,
+        bubble,
+        &mut scratch,
+    );
+}
+
+/// Same as `update_position_priorities`, reusing `others` to avoid per-receiver
+/// heap allocations on the relay tick.
+pub(crate) fn update_position_priorities_with_buf(
+    receiver: u8,
+    view: Option<Vec3>,
+    priorities: &mut [u8; MAX_SESSION_SLOTS],
+    snaps: &[PositionSnapshot],
+    ai: &[(u8, f32)],
+    bubble: Bubble,
+    others: &mut Vec<(u8, Option<f32>, bool)>,
+) {
+    others.clear();
+    let players_b2 = bubble.players.powi(2);
+    let ai_b2 = bubble.ai.powi(2);
     for snap in snaps {
         if snap.id == receiver {
             continue;
@@ -162,12 +187,12 @@ pub fn update_position_priorities(
             (Some(v), Some(p)) => Some(v.distance_squared(p)),
             _ => None,
         };
-        let outside = d2.is_some_and(|d2| d2 > bubble.players.powi(2));
+        let outside = d2.is_some_and(|d2| d2 > players_b2);
         let far = snap.spectating || (bubble.players > 0.0 && outside);
         others.push((snap.id, d2, far));
     }
     for &(id, d2) in ai {
-        others.push((id, Some(d2), d2 > bubble.ai.powi(2)));
+        others.push((id, Some(d2), d2 > ai_b2));
     }
     // Stable, so ties keep slot order.
     others.sort_by(|a, b| {
@@ -203,34 +228,51 @@ fn hold_far_position(held: &mut Vec<MegaEntry>, entry: MegaEntry) {
     }
 }
 
+/// Fixed wire size of an outbound 0x46 datagram.
+const POSITION_UPDATE_LEN: usize = 61;
+
+/// Encodes an outbound 0x46 into a stack buffer (zero heap allocation).
+pub(crate) fn encode_position_update(
+    session_id: u8,
+    ping: u16,
+    timestamp: u32,
+    p: &PositionUpdate,
+) -> [u8; POSITION_UPDATE_LEN] {
+    let mut buf = [0u8; POSITION_UPDATE_LEN];
+    buf[0] = proto::POSITION_UPDATE;
+    buf[1] = session_id;
+    buf[2] = p.sequence_id;
+    buf[3..7].copy_from_slice(&timestamp.to_le_bytes());
+    buf[7..9].copy_from_slice(&ping.to_le_bytes());
+    buf[9..13].copy_from_slice(&p.position.x.to_bits().to_le_bytes());
+    buf[13..17].copy_from_slice(&p.position.y.to_bits().to_le_bytes());
+    buf[17..21].copy_from_slice(&p.position.z.to_bits().to_le_bytes());
+    buf[21..25].copy_from_slice(&p.rotation.x.to_bits().to_le_bytes());
+    buf[25..29].copy_from_slice(&p.rotation.y.to_bits().to_le_bytes());
+    buf[29..33].copy_from_slice(&p.rotation.z.to_bits().to_le_bytes());
+    buf[33..37].copy_from_slice(&p.velocity.x.to_bits().to_le_bytes());
+    buf[37..41].copy_from_slice(&p.velocity.y.to_bits().to_le_bytes());
+    buf[41..45].copy_from_slice(&p.velocity.z.to_bits().to_le_bytes());
+    buf[45..49].copy_from_slice(&p.tyre_angular_speed);
+    buf[49] = p.steer_angle;
+    buf[50] = p.wheel_angle;
+    buf[51..53].copy_from_slice(&p.engine_rpm.to_le_bytes());
+    buf[53] = p.gear;
+    buf[54..58].copy_from_slice(&p.status_flags.to_le_bytes());
+    buf[58..60].copy_from_slice(&p.performance_delta.to_le_bytes());
+    buf[60] = p.gas;
+    buf
+}
+
 /// Encodes an outbound 0x46.
+#[cfg(test)]
 pub fn build_position_update(
     session_id: u8,
     ping: u16,
     timestamp: u32,
     p: &PositionUpdate,
 ) -> Vec<u8> {
-    let mut w = Writer::with_capacity(61);
-    w.u8(proto::POSITION_UPDATE);
-    w.u8(session_id);
-    w.u8(p.sequence_id);
-    w.u32(timestamp);
-    w.u16(ping);
-    w.vec3(p.position);
-    w.vec3(p.rotation);
-    w.vec3(p.velocity);
-    w.u8(p.tyre_angular_speed[0]);
-    w.u8(p.tyre_angular_speed[1]);
-    w.u8(p.tyre_angular_speed[2]);
-    w.u8(p.tyre_angular_speed[3]);
-    w.u8(p.steer_angle);
-    w.u8(p.wheel_angle);
-    w.u16(p.engine_rpm);
-    w.u8(p.gear);
-    w.u32(p.status_flags);
-    w.i16(p.performance_delta);
-    w.u8(p.gas);
-    w.into_bytes()
+    encode_position_update(session_id, ping, timestamp, p).to_vec()
 }
 
 /// The most cars in one 0x48, as AssettoServer sends.
@@ -278,13 +320,13 @@ pub(crate) fn build_mega_packet(server_time: u32, ping: u16, entries: &[MegaEntr
     w.into_bytes()
 }
 
-/// Encodes a 0xF9 ping.
-fn build_ping(server_time: u32, ping: u16) -> Vec<u8> {
-    let mut w = Writer::with_capacity(7);
-    w.u8(proto::PING_UPDATE);
-    w.u32(server_time);
-    w.u16(ping);
-    w.into_bytes()
+/// Encodes a 0xF9 ping into a stack buffer (zero heap allocation).
+fn build_ping(server_time: u32, ping: u16) -> [u8; 7] {
+    let mut buf = [0u8; 7];
+    buf[0] = proto::PING_UPDATE;
+    buf[1..5].copy_from_slice(&server_time.to_le_bytes());
+    buf[5..7].copy_from_slice(&ping.to_le_bytes());
+    buf
 }
 
 impl Server {
@@ -298,16 +340,19 @@ impl Server {
         // Reused every pass, so a pass allocates nothing for them.
         let mut ready: Vec<ReadyClient> = Vec::new();
         let mut batches: Vec<CustomBatch> = Vec::new();
+        let mut priority_buf: Vec<(u8, Option<f32>, bool)> = Vec::new();
         while !self.shutdown.is_cancelled() {
             // Who is ready, read once for the whole pass rather than by
             // locking every slot again in each step.
             self.ready_clients(&mut ready);
             self.relay_pass(&ready, &mut batches);
             let uptime_us = self.uptime_us();
-            self.maybe_tick(uptime_us, &ready);
+            let ticked = self.maybe_tick(uptime_us, &ready, &mut priority_buf);
             // The rest of vanilla's Step, in its order: pings, sun, race start.
             self.step_pings(uptime_us, &ready);
-            self.step_sun();
+            if ticked || self.sun_sent_us.load(Ordering::Relaxed) == 0 {
+                self.step_sun();
+            }
             self.step_race_start(uptime_us, &ready);
             let pause = if ready.is_empty() {
                 IDLE_RELAY_SLEEP
@@ -323,12 +368,17 @@ impl Server {
     /// it is always on. With AI traffic the tick also moves and sends the AI,
     /// ranked with the players (`step_traffic`). Each tick is due one interval
     /// after the last was due, not after it ran, so the rate holds exactly;
-    /// after a stall the schedule restarts from now.
-    fn maybe_tick(&self, uptime_us: i64, ready: &[ReadyClient]) {
+    /// after a stall the schedule restarts from now. Returns whether a tick ran.
+    fn maybe_tick(
+        &self,
+        uptime_us: i64,
+        ready: &[ReadyClient],
+        priority_buf: &mut Vec<(u8, Option<f32>, bool)>,
+    ) -> bool {
         let interval_us = 1_000_000 / i64::from(self.cfg.server.refresh_rate_hz.max(1));
         let due = self.next_tick_us.load(Ordering::SeqCst);
         if uptime_us < due {
-            return;
+            return false;
         }
         let next = if uptime_us - due >= interval_us {
             uptime_us + interval_us
@@ -343,7 +393,7 @@ impl Server {
         if self.traffic.is_some() {
             // The far players share the AI's 0x48s.
             self.step_traffic(ready, far);
-            return;
+            return true;
         }
         let now = self.server_time_millis();
         for (receiver, entries) in ready.iter().zip(&far) {
@@ -352,15 +402,17 @@ impl Server {
         let snaps = self.position_snapshots();
         let bubble = Bubble::new(&self.live().extra);
         for receiver in ready {
-            update_position_priorities(
+            update_position_priorities_with_buf(
                 receiver.session_id,
                 receiver.view.map(|p| p.position),
                 &mut receiver.client.decimation.lock().priority,
                 &snaps,
                 &[],
                 bubble,
+                priority_buf,
             );
         }
+        true
     }
 
     /// Refills `ready` with the ready clients and what the relay needs from
@@ -489,7 +541,8 @@ impl Server {
         } else {
             pos
         };
-        let mut packet = build_position_update(sender_id, sender.ping(), 0, pos);
+        let sender_ping = sender.ping();
+        let mut packet: Option<[u8; POSITION_UPDATE_LEN]> = None;
         for (receiver, batch) in ready.iter().zip(batches.iter_mut()) {
             if Arc::ptr_eq(&receiver.client, sender) {
                 continue;
@@ -502,22 +555,24 @@ impl Server {
             // stored at each car's last accepted update (docs/03 0x46).
             let timestamp = (i64::from(pos.timestamp) + offset - receiver.offset) as u32;
             if receiver.custom_update {
-                self.add_custom_update(receiver, batch, sender_id, sender.ping(), timestamp, pos);
+                self.add_custom_update(receiver, batch, sender_id, sender_ping, timestamp, pos);
                 continue;
             }
             if tier == OUTSIDE_BUBBLE_PRIORITY && live.batch_far_positions {
                 let entry = MegaEntry {
                     session_id: sender_id,
                     timestamp,
-                    ping: sender.ping(),
+                    ping: sender_ping,
                     pos: *pos,
                 };
                 hold_far_position(&mut receiver.client.far_positions.lock(), entry);
                 continue;
             }
-            packet[POSITION_TIMESTAMP..POSITION_TIMESTAMP + 4]
+            let buf = packet
+                .get_or_insert_with(|| encode_position_update(sender_id, sender_ping, 0, pos));
+            buf[POSITION_TIMESTAMP..POSITION_TIMESTAMP + 4]
                 .copy_from_slice(&timestamp.to_le_bytes());
-            self.send_udp(&packet, addr);
+            self.send_udp(buf, addr);
         }
     }
 
@@ -553,11 +608,16 @@ impl Server {
         let server_time = (now - receiver.offset) as u32;
         let ping = receiver.client.ping();
         for chunk in entries.chunks(MEGA_PACKET_BATCH) {
-            let packet = match chunk {
-                [e] => build_position_update(e.session_id, e.ping, e.timestamp, &e.pos),
-                _ => build_mega_packet(server_time, ping, chunk),
-            };
-            self.send_udp(&packet, addr);
+            match chunk {
+                [e] => {
+                    let packet = encode_position_update(e.session_id, e.ping, e.timestamp, &e.pos);
+                    self.send_udp(&packet, addr);
+                }
+                _ => {
+                    let packet = build_mega_packet(server_time, ping, chunk);
+                    self.send_udp(&packet, addr);
+                }
+            }
         }
     }
 
@@ -625,14 +685,15 @@ impl Server {
     /// keeps that one timer for the server, so the first round follows a
     /// session switch at once (docs/03 0x57).
     fn step_race_start(&self, uptime_us: i64, ready: &[ReadyClient]) {
+        if uptime_us - self.race_start_sent_us.load(Ordering::SeqCst) <= STEP_INTERVAL_US {
+            return;
+        }
         // One consistent pair, even across a clock rebase.
         let (start, server_now) = {
             let _clock = self.clock_lock.read();
             (self.sessions.start_time_ms(), self.server_time_millis())
         };
-        if server_now - start >= RACE_START_WINDOW_MS
-            || uptime_us - self.race_start_sent_us.load(Ordering::SeqCst) <= STEP_INTERVAL_US
-        {
+        if server_now - start >= RACE_START_WINDOW_MS {
             return;
         }
         self.race_start_sent_us.store(uptime_us, Ordering::SeqCst);

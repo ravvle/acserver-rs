@@ -420,8 +420,8 @@ impl Client {
         // count is 0 only if every sample is negative; vanilla would divide by
         // zero.
         let average = if count > 0 { sum / count } else { 0 };
-        self.last_ping
-            .store(u32::from(average as u16), Ordering::SeqCst);
+        let clamped_ping = average.clamp(0, i64::from(u16::MAX)) as u32;
+        self.last_ping.store(clamped_ping, Ordering::SeqCst);
         self.target_offset.store(
             i64::from(now) - average / 2 - i64::from(client_time),
             Ordering::SeqCst,

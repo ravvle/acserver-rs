@@ -44,6 +44,9 @@ impl Server {
     /// Vanilla's GetCarByDriverGuid: the listed slot reserved for `guid` or
     /// whose driver (booked or last seated) has it.
     pub(crate) fn car_by_driver_guid(&self, guid: &str) -> Option<Arc<EntryCar>> {
+        if guid.is_empty() {
+            return None;
+        }
         self.listed_cars()
             .into_iter()
             .find(|car| car.read(|s| s.guids.iter().any(|g| g == guid) || s.driver.guid == guid))
@@ -73,8 +76,11 @@ impl Server {
         if !cfg.password.is_empty() && !is_admin && !secret_equal(password, &cfg.password) {
             return "INCORRECT PASSWORD".to_string();
         }
-        if !self.car_legal(model) {
+        let Some(model) = self.canonical_car_model(model) else {
             return format!("ILLEGAL CAR,{}", self.booking_seconds_left());
+        };
+        if guid.is_empty() {
+            return "INVALID GUID".to_string();
         }
         if parse_steam_id(guid).is_some_and(|n| self.blacklisted(n)) {
             return "BLACKLISTED".to_string();
@@ -83,6 +89,7 @@ impl Server {
             return format!("PLUGIN AUTH FAILED: {reason}");
         }
 
+        let setup = load_fixed_setup(&self.cfg.base_dir, &setup_file(model, false));
         let _alloc = self.alloc.lock();
         let driver = Identity {
             name: name.to_string(),
@@ -94,6 +101,7 @@ impl Server {
             car.update(|s| {
                 s.model = model.to_string();
                 s.skin = skin.to_string();
+                s.setup = setup;
                 s.driver = driver;
             });
             car.booked_as_admin.store(is_admin, Ordering::SeqCst);
@@ -104,7 +112,6 @@ impl Server {
         let Some(car) = self.free_booking_slot() else {
             return "SERVER FULL".to_string();
         };
-        let setup = load_fixed_setup(&self.cfg.base_dir, &setup_file(model, false));
         car.update(|s| {
             s.model = model.to_string();
             s.skin = skin.to_string();
@@ -280,12 +287,14 @@ impl Server {
             .collect()
     }
 
-    /// Whether `model` is in [SERVER] CARS (vanilla isCarLegal).
-    pub(crate) fn car_legal(&self, model: &str) -> bool {
+    /// The canonical model name from [SERVER] CARS, if `model` is legal
+    /// (vanilla isCarLegal).
+    pub(crate) fn canonical_car_model<'a>(&'a self, model: &str) -> Option<&'a str> {
         self.cfg
             .server
             .cars
             .iter()
-            .any(|m| m.eq_ignore_ascii_case(model))
+            .find(|m| m.eq_ignore_ascii_case(model))
+            .map(String::as_str)
     }
 }

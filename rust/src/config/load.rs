@@ -736,9 +736,15 @@ fn validate_entries(server: &ServerConfig, entries: &[EntryCar]) -> Result<(), C
                 )));
             }
         }
-        if entry.restrictor < 0.0 || entry.restrictor > 100.0 {
+        if !entry.restrictor.is_finite() || entry.restrictor < 0.0 || entry.restrictor > 100.0 {
             return Err(invalid(format!(
                 "CAR_{i} RESTRICTOR must be between 0 and 100"
+            )));
+        }
+        if !entry.ballast.is_finite() || entry.ballast < 0.0 {
+            return Err(invalid(format!(
+                "CAR_{i} BALLAST={} is invalid",
+                entry.ballast
             )));
         }
         // Vanilla refuses to start on a ballast over MAX_BALLAST_KG (measured).
@@ -825,9 +831,10 @@ fn read_pitboxes(path: &Path) -> i64 {
     let Ok(bytes) = std::fs::read(path) else {
         return 0;
     };
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
     let Ok(UiTrack {
         pitboxes: Some(value),
-    }) = serde_json::from_slice(&bytes)
+    }) = serde_json::from_slice(bytes)
     else {
         return 0;
     };

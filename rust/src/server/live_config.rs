@@ -44,11 +44,16 @@ impl Live {
 
     fn validate(&self) -> Result<(), String> {
         let e = &self.extra;
-        if e.max_afk_time_minutes <= 0 {
-            return Err("MaxAfkTimeMinutes must be above 0".to_string());
+        if e.max_afk_time_minutes <= 0 || e.max_afk_time_minutes > 1_000_000 {
+            return Err("MaxAfkTimeMinutes must be between 1 and 1000000".to_string());
         }
-        if e.network_bubble_distance < 0.0 || self.server.time_of_day_multiplier < 0.0 {
-            return Err("the value cannot be negative".to_string());
+        if !e.network_bubble_distance.is_finite()
+            || e.network_bubble_distance < 0.0
+            || !self.server.time_of_day_multiplier.is_finite()
+            || self.server.time_of_day_multiplier < 0.0
+            || self.server.time_of_day_multiplier > 10_000.0
+        {
+            return Err("the value is out of range".to_string());
         }
         Ok(())
     }
@@ -170,7 +175,8 @@ fn write_lua(value: &Value, out: &mut String) {
                     .chars()
                     .next()
                     .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-                    && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+                    && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    && !is_lua_keyword(key);
                 if identifier {
                     out.push_str(key);
                 } else {
@@ -194,11 +200,39 @@ fn write_lua_string(s: &str, out: &mut String) {
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\{}", c as u32)),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\{:03}", c as u32)),
             c => out.push(c),
         }
     }
     out.push('"');
+}
+
+fn is_lua_keyword(s: &str) -> bool {
+    matches!(
+        s,
+        "and"
+            | "break"
+            | "do"
+            | "else"
+            | "elseif"
+            | "end"
+            | "false"
+            | "for"
+            | "function"
+            | "goto"
+            | "if"
+            | "in"
+            | "local"
+            | "nil"
+            | "not"
+            | "or"
+            | "repeat"
+            | "return"
+            | "then"
+            | "true"
+            | "until"
+            | "while"
+    )
 }
 
 /// Replaces field `name` of `current` (a serialized struct) with `text`
@@ -297,12 +331,13 @@ impl Server {
         let parts: Vec<&str> = key.split('.').collect();
         match parts.as_slice() {
             ["Server", field] => {
-                let mut live = self.live();
-                let mut v = serde_json::to_value(live.server).map_err(|e| e.to_string())?;
+                let mut guard = self.live.write();
+                let mut next = *guard;
+                let mut v = serde_json::to_value(next.server).map_err(|e| e.to_string())?;
                 set_field(&mut v, field, value)?;
-                live.server = serde_json::from_value(v).map_err(|e| e.to_string())?;
-                live.validate()?;
-                *self.live.write() = live;
+                next.server = serde_json::from_value(v).map_err(|e| e.to_string())?;
+                next.validate()?;
+                *guard = next;
             }
             ["Extra", "AiParams", field] => {
                 let traffic = self.traffic.as_ref().ok_or("AI traffic is off")?;
@@ -317,12 +352,13 @@ impl Server {
                 self.adjust_overbooking();
             }
             ["Extra", field] => {
-                let mut live = self.live();
-                let mut v = serde_json::to_value(live.extra).map_err(|e| e.to_string())?;
+                let mut guard = self.live.write();
+                let mut next = *guard;
+                let mut v = serde_json::to_value(next.extra).map_err(|e| e.to_string())?;
                 set_field(&mut v, field, value)?;
-                live.extra = serde_json::from_value(v).map_err(|e| e.to_string())?;
-                live.validate()?;
-                *self.live.write() = live;
+                next.extra = serde_json::from_value(v).map_err(|e| e.to_string())?;
+                next.validate()?;
+                *guard = next;
             }
             _ => return Err(format!("Could not find property {key}")),
         }

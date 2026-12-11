@@ -51,19 +51,22 @@ impl RandomWeather {
         {
             anyhow::bail!("RandomWeatherPlugin: a Min duration is above its Max");
         }
+        if cfg.max_weather_duration_minutes == 0 && cfg.max_transition_duration_seconds == 0 {
+            anyhow::bail!("RandomWeatherPlugin: at least one Max duration must be above 0");
+        }
         let mut weights: Vec<(WeatherType, f32)> =
             WEATHER_TYPES.iter().map(|t| (*t, 1.0)).collect();
         for (name, weight) in &cfg.weather_weights {
             let Some(kind) = find_weather_type(name) else {
                 anyhow::bail!("RandomWeatherPlugin: no weather type {name}");
             };
-            if *weight < 0.0 {
-                anyhow::bail!("RandomWeatherPlugin: the weight of {name} is negative");
+            if !weight.is_finite() || *weight < 0.0 {
+                anyhow::bail!("RandomWeatherPlugin: the weight of {name} is invalid");
             }
             weights[usize::from(kind.id)].1 = *weight;
         }
         let total: f32 = weights.iter().map(|(_, w)| w).sum();
-        if total <= 0.0 {
+        if !total.is_finite() || total <= 0.0 {
             anyhow::bail!("RandomWeatherPlugin: every weather weighs 0");
         }
         let mut sum = 0.0;
@@ -90,14 +93,12 @@ impl RandomWeather {
     /// until the next change.
     fn change(&self, server: &Server) -> Duration {
         let mut rng = rand::rng();
-        let weather_ms = 60_000
-            * rng.random_range(
-                self.cfg.min_weather_duration_minutes..=self.cfg.max_weather_duration_minutes,
-            );
-        let transition_ms = 1000
-            * rng.random_range(
-                self.cfg.min_transition_duration_seconds..=self.cfg.max_transition_duration_seconds,
-            );
+        let weather_ms = 60_000u64.saturating_mul(rng.random_range(
+            self.cfg.min_weather_duration_minutes..=self.cfg.max_weather_duration_minutes,
+        ));
+        let transition_ms = 1000u64.saturating_mul(rng.random_range(
+            self.cfg.min_transition_duration_seconds..=self.cfg.max_transition_duration_seconds,
+        ));
         let next = self.pick(rng.random::<f32>());
         tracing::info!(
             weather = next.name,
@@ -114,7 +115,7 @@ impl RandomWeather {
             None,
             None,
         );
-        Duration::from_millis(weather_ms + transition_ms)
+        Duration::from_millis(weather_ms.saturating_add(transition_ms).max(1000))
     }
 }
 

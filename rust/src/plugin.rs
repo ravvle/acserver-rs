@@ -1,7 +1,7 @@
 //! The ACSP v4 UDP plugin API (docs/06), as a `server::PluginBridge`.
 
 use parking_lot::Mutex;
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -66,16 +66,20 @@ impl PluginManager {
         if cfg.udp_plugin_local_port == 0 || cfg.udp_plugin_address.is_empty() {
             return Ok(None);
         }
-        let plugin_to = cfg
-            .udp_plugin_address
-            .to_socket_addrs()
+        let plugin_to = tokio::net::lookup_host(&cfg.udp_plugin_address)
+            .await
             .context("UDP_PLUGIN_ADDRESS")?
             .next()
             .context("UDP_PLUGIN_ADDRESS: no address")?;
         if plugin_to.port() == cfg.udp_plugin_local_port {
             anyhow::bail!("UDP_PLUGIN_ADDRESS port must differ from UDP_PLUGIN_LOCAL_PORT");
         }
-        let socket = UdpSocket::bind(("0.0.0.0", cfg.udp_plugin_local_port)).await?;
+        let bind_ip: std::net::IpAddr = if plugin_to.is_ipv6() {
+            std::net::Ipv6Addr::UNSPECIFIED.into()
+        } else {
+            std::net::Ipv4Addr::UNSPECIFIED.into()
+        };
+        let socket = UdpSocket::bind((bind_ip, cfg.udp_plugin_local_port)).await?;
         Ok(Some(Arc::new(PluginManager {
             server: Arc::clone(server),
             socket: Arc::new(socket),
@@ -230,7 +234,9 @@ impl PluginManager {
 
     fn send_connection(&self, id: u8, client: &Client) {
         let ident = client.identity();
-        let car = &self.server.entry_cars()[usize::from(ident.session_id)];
+        let Some(car) = self.server.car_by_id(ident.session_id) else {
+            return;
+        };
         let mut w = Writer::with_id(id);
         w.wstring8(&ident.name);
         w.wstring8(&ident.guid);
@@ -450,6 +456,6 @@ impl PluginBridge for PluginManager {
 
     /// Relays the game-protocol leaderboard packet verbatim (0x49).
     fn on_lap_completed(&self, payload: &[u8]) {
-        let _ = self.socket.try_send_to(payload, self.plugin_to);
+        self.send_bytes(payload);
     }
 }

@@ -222,7 +222,11 @@ impl Server {
                 Some("Weather configuration has been set.".to_string())
             }
             "setgrip" => {
-                let Some(grip) = args.first().and_then(|a| a.parse::<f32>().ok()) else {
+                let Some(grip) = args
+                    .first()
+                    .and_then(|a| a.parse::<f32>().ok())
+                    .filter(|v| v.is_finite())
+                else {
                     return Some("Usage: /setgrip <grip, 0-1>".to_string());
                 };
                 self.weather.set_grip(grip.clamp(0.0, 1.0));
@@ -260,7 +264,10 @@ impl Server {
                 ))
             }
             "setrain" => {
-                let values: Vec<f32> = args.iter().filter_map(|a| a.parse().ok()).collect();
+                let values: Vec<f32> = args
+                    .iter()
+                    .filter_map(|a| a.parse::<f32>().ok().filter(|v| v.is_finite()))
+                    .collect();
                 let [intensity, wetness, water] = values[..] else {
                     return Some(
                         "Usage: /setrain <intensity> <wetness> <water>, each 0-1".to_string(),

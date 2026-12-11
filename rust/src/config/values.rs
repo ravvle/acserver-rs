@@ -19,9 +19,9 @@ pub fn parse_steam_id(s: &str) -> Option<u64> {
     parse_digits(s)
 }
 
-/// A decimal float, `inf` or `nan`.
+/// A finite decimal float.
 pub fn parse_float(s: &str) -> Option<f64> {
-    s.parse::<f64>().ok()
+    s.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
 /// Vanilla reads a flag as an integer, non-zero meaning on; true/false,

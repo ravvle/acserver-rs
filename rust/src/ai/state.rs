@@ -150,11 +150,21 @@ impl CarTuning {
         );
         set(&mut self.vehicle_length_pre, o.vehicle_length_pre_meters);
         set(&mut self.vehicle_length_post, o.vehicle_length_post_meters);
-        self.min_safety_distance = o.min_ai_safety_distance_meters;
-        self.max_safety_distance = o.max_ai_safety_distance_meters;
-        self.allowed_lanes = o.allowed_lanes.clone();
-        self.min_lane_count = o.min_lane_count.map(|n| n.max(0) as usize);
-        self.max_lane_count = o.max_lane_count.map(|n| n.max(0) as usize);
+        if o.min_ai_safety_distance_meters.is_some() {
+            self.min_safety_distance = o.min_ai_safety_distance_meters;
+        }
+        if o.max_ai_safety_distance_meters.is_some() {
+            self.max_safety_distance = o.max_ai_safety_distance_meters;
+        }
+        if o.allowed_lanes.is_some() {
+            self.allowed_lanes = o.allowed_lanes.clone();
+        }
+        if let Some(n) = o.min_lane_count {
+            self.min_lane_count = Some(n.max(0) as usize);
+        }
+        if let Some(n) = o.max_lane_count {
+            self.max_lane_count = Some(n.max(0) as usize);
+        }
     }
 
     /// Whether this car may spawn at `point`: its lane count is in range,
@@ -201,10 +211,12 @@ impl JunctionChoices {
     }
 
     pub fn will_take(&mut self, spline: &AiSpline, junction: u32, rng: &mut impl Rng) -> bool {
-        let roll = rng.random::<f64>() < f64::from(spline.junctions[junction as usize].probability);
+        let prob = f64::from(spline.junctions[junction as usize].probability);
         match &mut self.taken {
-            Some(taken) => *taken.entry(junction).or_insert(roll),
-            None => roll,
+            Some(taken) => *taken
+                .entry(junction)
+                .or_insert_with(|| rng.random::<f64>() < prob),
+            None => rng.random::<f64>() < prob,
         }
     }
 
@@ -316,6 +328,8 @@ pub struct World<'a> {
     pub tuning: &'a CarTuning,
     /// Server time, ms.
     pub now: i64,
+    /// Effective traffic density (static or hourly).
+    pub density: f32,
     /// The slowest AI car at each spline point, if any.
     pub slowest_at: &'a dyn Fn(u32) -> Option<Obstacle>,
     /// Players in the world.
@@ -363,7 +377,8 @@ pub struct AiState {
     honk_start: i64,
     honk_end: i64,
     indicator: u32,
-    next_junction: Option<u32>,
+    /// Upcoming junction whose indicator is active, and whether we will take it.
+    next_junction: Option<(u32, bool)>,
     junction_passed: bool,
     end_indicator_distance: f32,
     #[default(10.0)]
@@ -485,7 +500,12 @@ impl AiState {
         }
         let min = world.tuning.min_safety_distance.unwrap_or(min);
         let max = world.tuning.max_safety_distance.unwrap_or(max);
-        let scale = 1.0 / params.traffic_density;
+        let density = if world.density.is_finite() && world.density > 0.0 {
+            world.density
+        } else {
+            params.traffic_density.max(f32::EPSILON)
+        };
+        let scale = 1.0 / density;
         self.safety_distance_squared = random_between(
             rng,
             (f64::from(min * min) * f64::from(scale)).round() as i64,
@@ -557,12 +577,19 @@ impl AiState {
                     self.end_indicator_distance = 0.0;
                 }
             }
-            if let Some(j) = self.next_junction
-                && spline.point(self.point).junction_end == Some(j)
-            {
-                self.junction_passed = true;
-                self.end_indicator_distance = spline.junctions[j as usize].indicate_distance_post;
-                self.next_junction = None;
+            if let Some((j, taken)) = self.next_junction {
+                let p = spline.point(self.point);
+                let passed = if taken {
+                    p.junction_end == Some(j)
+                } else {
+                    p.junction_start == Some(j)
+                };
+                if passed {
+                    self.junction_passed = true;
+                    self.end_indicator_distance =
+                        spline.junctions[j as usize].indicate_distance_post;
+                    self.next_junction = None;
+                }
             }
         }
         if moved {
@@ -658,7 +685,10 @@ impl AiState {
         let mut at = self.point;
         let mut max_speed = f32::MAX;
         let speed_squared = self.current_speed * self.current_speed;
-        while travelled < max_distance {
+        let max_steps = spline.points.len();
+        let mut steps = 0;
+        while travelled < max_distance && steps < max_steps {
+            steps += 1;
             travelled += spline.point(at).length;
             let Some(next) = self.junctions.next(spline, at, 1, rng) else {
                 break;
@@ -670,14 +700,15 @@ impl AiState {
                 && travelled < spline.junctions[j as usize].indicate_distance_pre
             {
                 let junction = &spline.junctions[j as usize];
-                let indicator = if self.junctions.will_take(spline, j, rng) {
+                let taken = self.junctions.will_take(spline, j, rng);
+                let indicator = if taken {
                     junction.indicate_when_taken
                 } else {
                     junction.indicate_when_not_taken
                 };
                 if indicator != 0 {
                     self.indicator = indicator;
-                    self.next_junction = Some(j);
+                    self.next_junction = Some((j, taken));
                     junction_found = true;
                 }
             }
@@ -690,15 +721,18 @@ impl AiState {
                     .max(0.0);
                 closest = Some(other);
             }
-            let corner = max_cornering_speed_squared(point.radius, tuning.cornering_speed_factor);
-            if corner < speed_squared {
-                let corner_speed = corner.sqrt();
-                let brake = braking_distance(
-                    self.current_speed - corner_speed,
-                    tuning.deceleration * tuning.cornering_brake_force_factor,
-                ) * tuning.cornering_brake_distance_factor;
-                if brake > travelled {
-                    max_speed = max_speed.min(corner_speed);
+            if point.radius > 0.0 {
+                let corner =
+                    max_cornering_speed_squared(point.radius, tuning.cornering_speed_factor);
+                if corner < speed_squared {
+                    let corner_speed = corner.sqrt();
+                    let brake = braking_distance(
+                        self.current_speed - corner_speed,
+                        tuning.deceleration * tuning.cornering_brake_force_factor,
+                    ) * tuning.cornering_brake_distance_factor;
+                    if brake > travelled {
+                        max_speed = max_speed.min(corner_speed);
+                    }
                 }
             }
         }
@@ -713,8 +747,11 @@ impl AiState {
         let mut best: Option<(Obstacle, f32)> = None;
         for player in world.players {
             let d2 = player.position.distance_squared(self.status.position);
+            if best.is_some_and(|(_, b)| d2 >= b) {
+                continue;
+            }
             let angle = self.angle_to(player.position);
-            if angle > 166.0 && angle < 194.0 && best.is_none_or(|(_, b)| d2 < b) {
+            if angle > 166.0 && angle < 194.0 {
                 best = Some((*player, d2));
             }
         }
@@ -880,6 +917,7 @@ mod tests {
             params,
             tuning,
             now,
+            density: params.traffic_density,
             slowest_at: &|_| None,
             players,
         }

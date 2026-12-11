@@ -332,11 +332,13 @@ impl Server {
         let extra_ini = extra_ini.trim();
         if extra.enable_csp && !extra_ini.is_empty() {
             let encoded = csp::encode_csp_extra_options(extra_ini).context("CSPExtraOptions")?;
-            // The welcome message carries a u16 character count.
+            // The 0x51 welcome packet is 4 header bytes plus UTF-32LE (4 bytes
+            // per char) and must fit in a single u16-framed TCP packet (65535 B).
             let chars = cfg.server.welcome_message.chars().count() + encoded.chars().count();
-            if chars > 0xFFFF {
+            let max_welcome_chars = (usize::from(u16::MAX) - 4) / 4;
+            if chars > max_welcome_chars {
                 anyhow::bail!(
-                    "CSPExtraOptions: welcome message plus options is {chars} characters (max 65535)"
+                    "CSPExtraOptions: welcome message plus options is {chars} characters (max {max_welcome_chars} to fit in one TCP frame)"
                 );
             }
             csp_extra = encoded;

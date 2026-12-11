@@ -135,7 +135,7 @@ pub(super) fn handle_reconfig(query: &HashMap<String, String>, body: &[u8]) -> R
 /// the standings by best lap, and the send throughput.
 pub(super) fn handle_entry_page(server: &Server) -> Response {
     let (cur, _) = server.sessions().current();
-    let left = server.sessions().time_left_ms() / 1000;
+    let left = (server.sessions().time_left_ms() / 1000).max(0);
 
     let mut b = String::new();
     b.push_str(concat!(

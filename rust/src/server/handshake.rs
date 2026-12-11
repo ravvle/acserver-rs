@@ -504,8 +504,9 @@ impl Server {
         w.f32(weather.track_grip);
         w.u8(car.session_id); // SpawnPosition (pit box index)
         w.i64(self.elapsed_ms());
+        let paths = &paths[..paths.len().min(usize::from(u8::MAX))];
         w.u8(paths.len() as u8);
-        for path in &paths {
+        for path in paths {
             w.string8(path);
         }
         w.string8(&cfg.legal_tyres);
@@ -526,7 +527,9 @@ impl Server {
         if address.is_empty() {
             return Ok(());
         }
-        let url = format!("http://{address}&GUID={guid}&PSW={password}");
+        let encoded_password =
+            percent_encoding::utf8_percent_encode(password, percent_encoding::NON_ALPHANUMERIC);
+        let url = format!("http://{address}&GUID={guid}&PSW={encoded_password}");
         tracing::info!(url = %address, "calling auth plugin");
 
         let body = match self.fetch_auth(&url).await {

@@ -37,6 +37,7 @@ fn valid_position(p: &PositionUpdate) -> bool {
     [p.position, p.rotation, p.velocity]
         .iter()
         .all(|v| v.is_finite())
+        && p.normalized_pos.is_finite()
         && p.position.abs().max_element() <= 100_000.0
         && p.velocity.abs().max_element() <= 500.0
 }
@@ -155,6 +156,9 @@ impl Server {
     /// Binds a UDP endpoint to a connected client (0x4E).
     fn handle_udp_association(&self, r: &mut Reader, addr: SocketAddr) {
         let id = r.u8();
+        if r.overflowed() {
+            return;
+        }
         let Some(car) = self.car_by_id(id) else {
             return;
         };
@@ -319,6 +323,9 @@ impl Server {
     /// one (0x4F).
     fn handle_session_request(&self, client: &Client, r: &mut Reader) {
         let believed = r.u8();
+        if r.overflowed() || client.relay_budget.check().is_err() {
+            return;
+        }
         let (cur, _) = self.sessions.current();
         if believed != cur.kind.as_u8() {
             self.send_current_session(client);
@@ -329,6 +336,9 @@ impl Server {
     fn handle_pong(&self, client: &Arc<Client>, r: &mut Reader) {
         let sent_time = r.i32();
         let client_time = r.i32();
+        if r.overflowed() {
+            return;
+        }
         // Held so a clock rebase cannot land between the reading and the store.
         let _clock = self.clock_lock.read();
         let now = self.server_time_millis() as i32;

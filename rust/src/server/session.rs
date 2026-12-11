@@ -44,6 +44,9 @@ struct SessionState {
     /// A practice or qualifying session's time has run out and it waits for
     /// cars on their last lap (see `session_tick`).
     overtime: bool,
+    /// Monotonically incremented on every session switch or restart, so
+    /// delayed timers from an earlier run of the same index are ignored.
+    generation: u64,
     /// The current session's starting order (see `set_grid`); `None` for
     /// entry-list order.
     grid: Option<Vec<u8>>,
@@ -72,6 +75,7 @@ impl SessionManager {
                 race_end_at: None,
                 last_race_inverted: false,
                 overtime: false,
+                generation: 0,
                 grid: None,
             }),
         }
@@ -207,6 +211,7 @@ impl Server {
     /// Milliseconds since the current session's timed start (negative during
     /// the race wait).
     pub fn elapsed_ms(&self) -> i64 {
+        let _clock = self.clock_lock.read();
         let start = self.sessions.start_time_ms();
         self.server_time_millis() - start
     }
@@ -222,11 +227,12 @@ impl Server {
     }
 
     fn session_tick(self: &Arc<Self>) {
-        let (cur, idx, ends_at, overtime, finished) = {
+        let (cur, idx, generation, ends_at, overtime, finished) = {
             let st = self.sessions.lock();
             (
                 st.sessions[st.current_index].clone(),
                 st.current_index,
+                st.generation,
                 st.ends_at,
                 st.overtime,
                 st.finished,
@@ -235,7 +241,7 @@ impl Server {
         let now = Instant::now();
         match cur.kind {
             SessionType::Race => {
-                self.tick_race(&cur, idx, ends_at, finished, now);
+                self.tick_race(&cur, idx, generation, ends_at, finished, now);
                 return;
             }
             SessionType::Booking => {
@@ -245,7 +251,7 @@ impl Server {
                     && now > ends_at
                     && !self.switch_stalled()
                 {
-                    self.advance_from(idx);
+                    self.advance_from(idx, generation);
                 }
                 return;
             }
@@ -271,7 +277,7 @@ impl Server {
             let grace = Duration::from_millis(u64::from(self.fastest_lap())) * wait_perc / 100;
             {
                 let mut st = self.sessions.lock();
-                if st.current_index != idx || st.overtime {
+                if st.generation != generation || st.overtime {
                     return;
                 }
                 st.overtime = true;
@@ -287,7 +293,7 @@ impl Server {
         // It ends when the window closes, or at once when no ready car is
         // still on its last lap at more than 5 m/s.
         if now >= ends_at || !self.car_still_on_last_lap() {
-            self.end_session(idx);
+            self.end_session(idx, generation);
         }
     }
 
@@ -330,6 +336,7 @@ impl Server {
         self: &Arc<Self>,
         cur: &SessionConfig,
         idx: usize,
+        generation: u64,
         ends_at: Option<Instant>,
         finished: bool,
         now: Instant,
@@ -340,7 +347,7 @@ impl Server {
                     "race has too few cars; moving to the next session session={}",
                     cur.name
                 ));
-                self.advance_from(idx);
+                self.advance_from(idx, generation);
             }
             return;
         }
@@ -353,7 +360,7 @@ impl Server {
             && now > ends_at
         {
             let mut st = self.sessions.lock();
-            if st.current_index == idx && st.race_end_at.is_none() {
+            if st.generation == generation && st.race_end_at.is_none() {
                 st.time_up = true;
             }
         }
@@ -388,7 +395,7 @@ impl Server {
         let laps = car.result().num_laps;
         let extra_lap = self.cfg.server.race_extra_lap;
 
-        let (done, first) = {
+        let (done, first, generation) = {
             let mut st = self.sessions.lock();
             if st.current_index != idx {
                 return;
@@ -417,20 +424,20 @@ impl Server {
             if first {
                 st.race_end_at = Some(Instant::now());
             }
-            (done, first)
+            (done, first, st.generation)
         };
 
         if done {
             car.update(|s| s.result.has_completed_last_lap = true);
         }
         if first {
-            self.arm_race_over(&cur, idx);
+            self.arm_race_over(&cur, idx, generation);
         }
     }
 
     /// Ends the race max(RACE_OVER_TIME, 30) s after the first car finished,
     /// unless every loaded car finishes first (measured).
-    fn arm_race_over(self: &Arc<Self>, cur: &SessionConfig, idx: usize) {
+    fn arm_race_over(self: &Arc<Self>, cur: &SessionConfig, idx: usize, generation: u64) {
         let cap_seconds = self
             .cfg
             .server
@@ -439,15 +446,15 @@ impl Server {
         tracing::info!(session = %cur.name, cap_seconds, "race finishing");
         let delay = Duration::from_secs(cap_seconds.into());
         let server = Arc::clone(self);
-        self.spawn_after(delay, move || server.end_session(idx));
+        self.spawn_after(delay, move || server.end_session(idx, generation));
     }
 
     /// Sends 0x4B once a car has finished and every loaded car has, without
     /// waiting for the RACE_OVER_TIME cap (vanilla Step).
     pub(crate) fn end_race_if_all_finished(self: &Arc<Self>) {
-        let (idx, started) = {
+        let (idx, generation, started) = {
             let st = self.sessions.lock();
-            (st.current_index, st.race_end_at.is_some())
+            (st.current_index, st.generation, st.race_end_at.is_some())
         };
         if !started {
             return;
@@ -460,7 +467,7 @@ impl Server {
                 return;
             }
         }
-        self.end_session(idx);
+        self.end_session(idx, generation);
     }
 
     /// Rejects a lap from a car that has completed its last lap (any session
@@ -482,10 +489,10 @@ impl Server {
 
     /// Sends 0x4B once and advances after max(RESULT_SCREEN_TIME, 10)
     /// seconds. Vanilla does this for every session type.
-    pub(crate) fn end_session(self: &Arc<Self>, idx: usize) {
+    pub(crate) fn end_session(self: &Arc<Self>, idx: usize, generation: u64) {
         let name = {
             let mut st = self.sessions.lock();
-            if st.current_index != idx || st.finished {
+            if st.current_index != idx || st.generation != generation || st.finished {
                 return;
             }
             st.finished = true;
@@ -509,7 +516,7 @@ impl Server {
             let wait = tokio::time::sleep(delay);
             if server.shutdown.run_until_cancelled(wait).await.is_some() {
                 server.wait_loaded().await;
-                server.advance_from(idx);
+                server.advance_from(idx, generation);
             }
         });
     }
@@ -541,10 +548,13 @@ impl Server {
     /// session it loops to the first with LOOP_MODE, and otherwise shuts the
     /// server down. A last race with REVERSED_GRID_RACE_POSITIONS first runs
     /// again on a reversed grid (docs/02 0x4A).
-    pub(crate) fn advance_from(self: &Arc<Self>, from: usize) -> bool {
+    pub(crate) fn advance_from(self: &Arc<Self>, from: usize, generation: u64) -> bool {
         let _switch = self.session_switch.lock();
-        if self.sessions.lock().current_index != from {
-            return false;
+        {
+            let st = self.sessions.lock();
+            if st.current_index != from || st.generation != generation {
+                return false;
+            }
         }
 
         // Vanilla's NextSession sorts the finished session's results once more
@@ -665,6 +675,7 @@ impl Server {
             let mut st = self.sessions.lock();
             self.rebase_clock_locked();
             st.current_index = index;
+            st.generation = st.generation.wrapping_add(1);
             st.finished = false;
             st.time_up = false;
             st.leader_laps = 0;
@@ -688,6 +699,7 @@ impl Server {
         for car in &self.entry_cars {
             car.reset_result();
         }
+        let _ = self.recorder.drain();
         self.reset_ranking();
         self.votes.lock().discard();
 
@@ -754,8 +766,11 @@ impl Server {
             tracing::warn!("session skip stalled: a client is still loading");
             return false;
         }
-        let (_, idx) = self.sessions.current();
-        self.advance_from(idx);
+        let (idx, generation) = {
+            let st = self.sessions.lock();
+            (st.current_index, st.generation)
+        };
+        self.advance_from(idx, generation);
         true
     }
 }

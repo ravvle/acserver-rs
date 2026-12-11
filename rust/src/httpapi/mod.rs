@@ -167,7 +167,9 @@ async fn handle(State(http): State<Arc<Http>>, request: Request) -> Response {
     let Ok(body) = tokio::time::timeout(BODY_TIMEOUT, read).await else {
         return StatusCode::REQUEST_TIMEOUT.into_response();
     };
-    let body = body.unwrap_or_default();
+    let Ok(body) = body else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
     let incoming = Incoming { path, query };
     handle_root(server, &incoming, &body).await
 }
@@ -177,6 +179,9 @@ const MAX_PLUGIN_BODY_BYTES: usize = 64 << 20;
 
 /// How long a plugin route's body may take to arrive: a clip is megabytes.
 const PLUGIN_BODY_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Cap on simultaneous large plugin bodies (up to 64 MiB each) buffered in RAM.
+static PLUGIN_BODY_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
 /// A route an EnablePlugins plugin owns.
 async fn handle_plugin(
@@ -198,6 +203,9 @@ async fn handle_plugin(
         headers,
         peer,
         body: bytes::Bytes::new(),
+    };
+    let Ok(_slot) = PLUGIN_BODY_SLOTS.try_acquire() else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
     if let Some(r) = server.plugin_admit(&incoming) {
         return plugin_response(r);
@@ -235,12 +243,16 @@ fn handle_script(server: &Server, index: &str) -> Response {
     else {
         return not_found();
     };
+    let safe_name: String = name
+        .chars()
+        .filter(|c| c.is_ascii_graphic() && !matches!(c, '"' | '\\'))
+        .collect();
     (
         [
             (header::CONTENT_TYPE, "text/x-lua".to_string()),
             (
                 header::CONTENT_DISPOSITION,
-                format!("attachment; filename=\"{}\"", name.replace('"', "")),
+                format!("attachment; filename=\"{safe_name}\""),
             ),
         ],
         source,

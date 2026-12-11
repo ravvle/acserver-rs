@@ -42,7 +42,11 @@ pub fn lookup(table: &[LutEntry], x: f64) -> f64 {
     for pair in table.windows(2) {
         let (a, b) = (pair[0], pair[1]);
         if x <= b.sun_angle {
-            let t = (x - a.sun_angle) / (b.sun_angle - a.sun_angle);
+            let span = b.sun_angle - a.sun_angle;
+            if span == 0.0 {
+                return a.time_mult;
+            }
+            let t = (x - a.sun_angle) / span;
             return a.time_mult + (b.time_mult - a.time_mult) * t;
         }
     }
@@ -53,12 +57,20 @@ impl TimeDilation {
     pub fn new(cfg: &Config, settings: TimeDilationConfiguration) -> anyhow::Result<TimeDilation> {
         require_weatherfx(cfg, "TimeDilationPlugin")?;
         if settings.lookup_table.is_empty()
-            || settings.lookup_table.iter().any(|e| e.time_mult < 0.0)
+            || settings
+                .lookup_table
+                .iter()
+                .any(|e| !e.sun_angle.is_finite() || !e.time_mult.is_finite() || e.time_mult < 0.0)
         {
-            anyhow::bail!("TimeDilationPlugin: LookupTable needs entries with TimeMult >= 0");
+            anyhow::bail!(
+                "TimeDilationPlugin: LookupTable needs finite entries with TimeMult >= 0"
+            );
         }
         let mut table = settings.lookup_table;
         table.sort_by(|a, b| a.sun_angle.total_cmp(&b.sun_angle));
+        if table.windows(2).any(|w| w[0].sun_angle == w[1].sun_angle) {
+            anyhow::bail!("TimeDilationPlugin: duplicate SunAngle entries in LookupTable");
+        }
         Ok(TimeDilation { table })
     }
 }

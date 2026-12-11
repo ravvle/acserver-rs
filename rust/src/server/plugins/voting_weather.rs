@@ -57,7 +57,7 @@ impl VotingWeather {
                 "VotingWeatherPlugin: NumChoices >= 2, VotingIntervalMinutes >= 1, VotingDurationSeconds >= 1"
             );
         }
-        if cfg.voting_duration_seconds >= cfg.voting_interval_minutes * 60 {
+        if cfg.voting_duration_seconds >= cfg.voting_interval_minutes.saturating_mul(60) {
             anyhow::bail!("VotingWeatherPlugin: the vote must be shorter than the interval");
         }
         let mut blacklist = HashSet::new();
@@ -71,6 +71,13 @@ impl VotingWeather {
             .filter(|t| !blacklist.contains(&t.id))
             .copied()
             .collect();
+        if weathers.len() < cfg.num_choices {
+            anyhow::bail!(
+                "VotingWeatherPlugin: only {} non-blacklisted weathers for NumChoices={}",
+                weathers.len(),
+                cfg.num_choices
+            );
+        }
         Ok(VotingWeather {
             cfg,
             weathers,
@@ -138,7 +145,8 @@ impl Plugin for VotingWeather {
         let s = Arc::clone(server);
         let shutdown = server.shutdown.clone();
         let duration = Duration::from_secs(self.cfg.voting_duration_seconds);
-        let pause = Duration::from_secs(self.cfg.voting_interval_minutes * 60) - duration;
+        let interval = Duration::from_secs(self.cfg.voting_interval_minutes.saturating_mul(60));
+        let pause = interval.saturating_sub(duration);
         server.spawn_task(async move {
             loop {
                 self.open_vote(&s);

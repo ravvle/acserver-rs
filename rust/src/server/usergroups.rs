@@ -52,6 +52,11 @@ impl UserGroup {
     /// Reads the file. A missing one is created or read as empty. Lines
     /// that are not ids (blanks, "#" comments) are skipped.
     fn load(&self) -> std::io::Result<()> {
+        let mut modified = self.modified.lock();
+        self.load_locked(&mut modified)
+    }
+
+    fn load_locked(&self, modified: &mut Option<SystemTime>) -> std::io::Result<()> {
         if !self.path.exists() && self.create_if_missing {
             std::fs::write(&self.path, "")?;
         }
@@ -71,17 +76,18 @@ impl UserGroup {
         }
         tracing::info!(group = %self.name, file = %self.path.display(), entries = guids.len(), "user group loaded");
         *self.guids.write() = guids;
-        *self.modified.lock() = self.modified_time();
+        *modified = self.modified_time();
         Ok(())
     }
 
     /// Re-reads the file if it changed since the last read.
     fn reload_if_changed(&self) -> bool {
+        let mut modified = self.modified.lock();
         let now = self.modified_time();
-        if now == *self.modified.lock() {
+        if now == *modified {
             return false;
         }
-        match self.load() {
+        match self.load_locked(&mut modified) {
             Ok(()) => true,
             Err(err) => {
                 tracing::error!(group = %self.name, %err, "user group reload failed");
@@ -100,7 +106,8 @@ impl UserGroup {
 
     /// Adds `guid`, appending it to the file. False if it was there.
     pub fn add(&self, guid: u64) -> std::io::Result<bool> {
-        if !self.guids.write().insert(guid) {
+        let mut modified = self.modified.lock();
+        if self.guids.read().contains(&guid) {
             return Ok(false);
         }
         use std::io::Write as _;
@@ -109,22 +116,25 @@ impl UserGroup {
             .append(true)
             .open(&self.path)?;
         writeln!(file, "{guid}")?;
-        *self.modified.lock() = self.modified_time();
+        self.guids.write().insert(guid);
+        *modified = self.modified_time();
         Ok(true)
     }
 
     /// Removes `guid`, rewriting the file. False if it was not there.
     pub fn remove(&self, guid: u64) -> std::io::Result<bool> {
-        if !self.guids.write().remove(&guid) {
+        let mut modified = self.modified.lock();
+        if !self.guids.read().contains(&guid) {
             return Ok(false);
         }
         remove_line(&self.path, guid)?;
-        *self.modified.lock() = self.modified_time();
+        self.guids.write().remove(&guid);
+        *modified = self.modified_time();
         Ok(true)
     }
 }
 
-/// Drops every line that is `guid` from a file of ids.
+/// Drops every line that is `guid` from a file of ids, rewriting atomically.
 pub fn remove_line(path: &std::path::Path, guid: u64) -> std::io::Result<()> {
     let Ok(text) = std::fs::read_to_string(path) else {
         return Ok(());
@@ -135,7 +145,13 @@ pub fn remove_line(path: &std::path::Path, guid: u64) -> std::io::Result<()> {
     if !body.is_empty() {
         body.push('\n');
     }
-    std::fs::write(path, body)
+    let tmp = path.with_extension(format!("tmp.{}", rand::random::<u64>()));
+    std::fs::write(&tmp, body)?;
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Every configured group, by name.
@@ -338,7 +354,10 @@ impl Server {
         let server = Arc::clone(self);
         self.spawn_ticker(
             std::time::Duration::from_secs(RELOAD_INTERVAL_SECS),
-            move || server.reload_user_groups(),
+            move || {
+                let s = Arc::clone(&server);
+                tokio::task::spawn_blocking(move || s.reload_user_groups());
+            },
         );
     }
 }

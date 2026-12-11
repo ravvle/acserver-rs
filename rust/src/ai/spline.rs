@@ -360,9 +360,12 @@ impl AiSpline {
         }
         for i in 0..self.points.len() as u32 {
             let point = self.point(i).clone();
-            let (None, Some(next)) = (point.right, point.next) else {
+            let Some(next) = point.next else {
                 continue;
             };
+            if point.left.is_some() && point.right.is_some() {
+                continue;
+            }
             let next_pos = self.point(next).position;
             // Heading in degrees, as AssettoServer measures it.
             let direction = -((point.position.z - next_pos.z) as f64)
@@ -382,9 +385,9 @@ impl AiSpline {
                     .filter(|&(_, d2)| d2 < LANE_DETECTION_RADIUS * LANE_DETECTION_RADIUS)
                     .map(|(id, _)| id)
             };
-            let left = near(probe(-direction + 90.0));
-            let right = near(probe(-direction - 90.0));
-            if let Some(found) = left {
+            if point.left.is_none()
+                && let Some(found) = near(probe(-direction + 90.0))
+            {
                 self.points[i as usize].left = Some(found);
                 if self.same_direction(i, found) {
                     self.points[found as usize].right = Some(i);
@@ -392,7 +395,9 @@ impl AiSpline {
                     self.points[found as usize].left = Some(i);
                 }
             }
-            if let Some(found) = right {
+            if point.right.is_none()
+                && let Some(found) = near(probe(-direction - 90.0))
+            {
                 self.points[i as usize].right = Some(found);
                 if self.same_direction(i, found) {
                     self.points[found as usize].left = Some(i);
@@ -481,7 +486,11 @@ impl AiSpline {
             if let Some(connect) = &spline.connect_end {
                 let end = self.resolve(lanes, connect)?;
                 let start = lane.first + lane.count - 1;
+                let length = self.points[start as usize]
+                    .position
+                    .distance(self.points[end as usize].position);
                 self.points[start as usize].next = Some(end);
+                self.points[start as usize].length = length;
                 self.add_junction(Junction {
                     start,
                     end,
@@ -493,7 +502,14 @@ impl AiSpline {
                 });
             }
             for record in &spline.junctions {
-                if record.start as u32 >= lane.count {
+                let Ok(start_offset) = u32::try_from(record.start) else {
+                    bail!(
+                        "config.yml: junction {} starts past the end of {}",
+                        record.name,
+                        spline.name
+                    );
+                };
+                if start_offset >= lane.count {
                     bail!(
                         "config.yml: junction {} starts past the end of {}",
                         record.name,
@@ -503,7 +519,7 @@ impl AiSpline {
                 let end = self.resolve(lanes, &record.end)?;
                 tracing::debug!(name = %record.name, from = %spline.name, start = record.start, end = %record.end, "AI junction");
                 self.add_junction(Junction {
-                    start: lane.first + record.start as u32,
+                    start: lane.first + start_offset,
                     end,
                     probability: record.probability,
                     indicate_when_taken: record.indicate_when_taken.flags(),

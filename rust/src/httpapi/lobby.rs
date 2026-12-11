@@ -45,7 +45,8 @@ fn truncate_cars(cars: &[String]) -> String {
     if joined.len() <= 1200 {
         return joined;
     }
-    let mut cut = &joined[..1200];
+    let end = joined.floor_char_boundary(1200);
+    let mut cut = &joined[..end];
     if let Some(i) = cut.rfind(',') {
         cut = &cut[..i];
     }
@@ -288,8 +289,18 @@ impl Registrar {
             Err(err) => return (String::new(), Err(err.to_string())),
         };
         let status = response.status();
-        let bytes = response.bytes().await.unwrap_or_default();
-        let body = String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]).into_owned();
+        let mut response = response;
+        let mut bytes = Vec::new();
+        while bytes.len() < 4096 {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    let take = (4096 - bytes.len()).min(chunk.len());
+                    bytes.extend_from_slice(&chunk[..take]);
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+        let body = String::from_utf8_lossy(&bytes).into_owned();
         if status != reqwest::StatusCode::OK {
             return (body, Err(format!("http {status}")));
         }

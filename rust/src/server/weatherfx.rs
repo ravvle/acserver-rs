@@ -170,6 +170,7 @@ pub fn sun_altitude_degrees(at: DateTime<Utc>, latitude: f64, longitude: f64) ->
     let hour_angle = sidereal - right_ascension;
     let phi = rad * latitude;
     (phi.sin() * declination.sin() + phi.cos() * declination.cos() * hour_angle.cos())
+        .clamp(-1.0, 1.0)
         .asin()
         .to_degrees()
 }
@@ -390,7 +391,9 @@ impl WeatherFx {
                     rain_water: kind.rain_water,
                     track_grip: grip,
                 },
-                rain: RainModel::default(),
+                rain: RainModel {
+                    wetness: f64::from(kind.rain_wetness),
+                },
                 now,
             }),
             tz,
@@ -416,7 +419,12 @@ impl WeatherFx {
                 f64::from(live.server.time_of_day_multiplier)
             };
             let mult = self.time_mult.lock().unwrap_or(configured);
-            fx.now += chrono::Duration::milliseconds((dt_ms as f64 * mult) as i64);
+            let step_ms = (dt_ms as f64 * mult).clamp(-86_400_000.0, 86_400_000.0) as i64;
+            if let Some(delta) = chrono::Duration::try_milliseconds(step_ms)
+                && let Some(next) = fx.now.checked_add_signed(delta)
+            {
+                fx.now = next;
+            }
             if live.extra.lock_server_date {
                 let real_day = Utc::now().with_timezone(&self.tz).date_naive();
                 let local = fx.now.with_timezone(&self.tz);
@@ -512,11 +520,15 @@ impl WeatherFx {
         c.rain_intensity = kind.rain_intensity;
         c.rain_wetness = kind.rain_wetness;
         c.rain_water = kind.rain_water;
+        fx.rain.wetness = f64::from(kind.rain_wetness);
     }
 
     /// Sets rain, wetness and puddles directly (/setrain); the rain model
     /// carries on from there.
     pub fn set_rain(&self, intensity: f32, wetness: f32, water: f32) {
+        if !intensity.is_finite() || !wetness.is_finite() || !water.is_finite() {
+            return;
+        }
         let mut fx = self.lock();
         fx.conditions.rain_intensity = intensity.clamp(0.0, 1.0);
         fx.conditions.rain_wetness = wetness.clamp(0.0, 1.0);

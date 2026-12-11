@@ -275,6 +275,9 @@ impl Server {
         let Ok(value) = args[1].parse::<f32>() else {
             return syntax();
         };
+        if !value.is_finite() {
+            return syntax();
+        }
         // Out-of-range values are refused, not clamped, before the car lookup.
         if value < 0.0 {
             if restrictor {

@@ -248,6 +248,12 @@ impl ExtraConfig {
 
     fn validate(&self) -> Result<(), String> {
         self.ai_params.validate()?;
+        if !(0..=i64::from(u16::MAX)).contains(&self.rcon_port) {
+            return Err(format!(
+                "RconPort {} out of range (0..=65535)",
+                self.rcon_port
+            ));
+        }
         // 0 would drop every player the moment their handshake completes.
         if self.player_loading_timeout_minutes <= 0 {
             return Err("PlayerLoadingTimeoutMinutes must be above 0".to_string());

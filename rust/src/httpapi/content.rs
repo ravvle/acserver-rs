@@ -2,7 +2,6 @@
 //! EnableContentDownloads. Zips are built from the --content folder, and the
 //! manifest uses relative URLs, so no public IP is needed.
 
-use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -232,9 +231,9 @@ fn track_zip(server: &Server, content: &Path) -> Option<ZipTarget> {
     Some((dir, cache, track.clone()))
 }
 
-/// Serialises zip builds, so concurrent first requests build each one
-/// once. Builds are few (one per car, skin and track), so one lock will do.
-static ZIP_BUILD: Mutex<()> = Mutex::new(());
+/// Serialises zip builds asynchronously, so concurrent first requests build
+/// each archive once without pinning blocking worker threads on a sync mutex.
+static ZIP_BUILD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// The file name a download is offered under.
 fn download_name(prefix: &str) -> String {
@@ -252,24 +251,21 @@ async fn serve_cached_zip(
     request: Request,
 ) -> Response {
     let disposition = format!("attachment; filename=\"{}\"", download_name(&prefix));
-    let built = {
-        let cache = cache.clone();
-        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-            // Another build need not hold up a download that is cached.
-            if cache.is_file() {
-                return Ok(());
+    let cached = tokio::fs::metadata(&cache).await.is_ok_and(|m| m.is_file());
+    if !cached {
+        let _guard = ZIP_BUILD.lock().await;
+        let still_missing = !tokio::fs::metadata(&cache).await.is_ok_and(|m| m.is_file());
+        if still_missing {
+            let cache_for_build = cache.clone();
+            let built = tokio::task::spawn_blocking(move || {
+                build_zip_file(&cache_for_build, &dir, &prefix)
+            })
+            .await;
+            if !matches!(built, Ok(Ok(()))) {
+                tracing::error!(path = %cache.display(), result = ?built, "content zip could not be built");
+                return plain_error(StatusCode::INTERNAL_SERVER_ERROR, "content unavailable");
             }
-            let _guard = ZIP_BUILD.lock();
-            if cache.is_file() {
-                return Ok(()); // built while we waited
-            }
-            build_zip_file(&cache, &dir, &prefix)
-        })
-        .await
-    };
-    if !matches!(built, Ok(Ok(()))) {
-        tracing::error!(path = %cache.display(), result = ?built, "content zip could not be built");
-        return plain_error(StatusCode::INTERNAL_SERVER_ERROR, "content unavailable");
+        }
     }
     // ServeFile handles Range, HEAD and If-Modified-Since.
     let Ok(served) = tower_http::services::ServeFile::new(&cache)
@@ -314,7 +310,7 @@ fn add_tree<W: std::io::Write + std::io::Seek>(
 ) -> std::io::Result<()> {
     for entry in walkdir::WalkDir::new(root).sort_by_file_name() {
         let entry = entry?;
-        if entry.file_type().is_dir() {
+        if !entry.file_type().is_file() {
             continue;
         }
         let path = entry.path();

@@ -17,7 +17,7 @@ use super::client::{Client, MAX_SESSION_SLOTS};
 use super::entrycar::{EntryCar, PositionUpdate};
 use super::loops::{
     Bubble, CustomBatch, MEGA_PACKET_BATCH, MegaEntry, ReadyClient, build_mega_packet,
-    update_position_priorities,
+    update_position_priorities_with_buf,
 };
 use crate::ai::{AiSpline, AiState, BuildOptions, CarTuning, JunctionChoices, Obstacle, World};
 use crate::config::{AiMode, AiParams, Config};
@@ -290,13 +290,15 @@ fn random_weighted(rng: &mut impl Rng, max: usize) -> usize {
     }
     let roll = rng.random_range(0..total);
     let mut target = 0;
-    let mut i = max;
-    while i < total {
-        if roll < i {
+    let mut weight = max;
+    let mut acc = weight;
+    while acc < total {
+        if roll < acc {
             break;
         }
         target += 1;
-        i += i.saturating_sub(1).max(1);
+        weight -= 1;
+        acc += weight;
     }
     target.min(max - 1)
 }
@@ -410,33 +412,9 @@ impl Server {
     pub(crate) fn adjust_overbooking(&self) {
         let Some(traffic) = &self.traffic else { return };
         let players = self.connected_count();
+        let params = traffic.params();
         let mut inner = traffic.lock();
-        let density = inner.density;
-        let ai_slots: Vec<usize> = (0..inner.slots.len())
-            .filter(|&i| inner.slots[i].controlled)
-            .collect();
-        if ai_slots.is_empty() {
-            return;
-        }
-        let per_player = ((traffic.params().ai_per_player_target_count as f32 * density).round()
-            as usize)
-            .min(ai_slots.len());
-        let target =
-            (players * per_player).min(traffic.params().max_ai_target_count.max(0) as usize);
-        let each = target / ai_slots.len();
-        let rest = target % ai_slots.len();
-        tracing::debug!(players, slots = ai_slots.len(), target, "AI overbooking");
-        for (n, &i) in ai_slots.iter().enumerate() {
-            let slot = &mut inner.slots[i];
-            let mut count = if n < rest { each + 1 } else { each };
-            if let Some(max) = slot.tuning.max_overbooking {
-                count = count.min(max);
-            }
-            while slot.states.len() < count {
-                slot.states.push(AiState::default());
-            }
-            slot.target_count = count;
-        }
+        adjust_overbooking_inner(&params, players, &mut inner);
     }
 
     /// /setaioverbooking: every AI slot drives `count` cars, until the next
@@ -488,146 +466,161 @@ impl Server {
             .weatherfx
             .as_ref()
             .map_or(0.0, |fx| fx.conditions().rain_intensity);
+        let bubble = Bubble::new(&self.live().extra);
+        let two_way = params.two_way_traffic;
+        let min_state_d2 = params.min_state_distance_meters.powi(2);
+        // Snapshot player positions before taking `traffic.lock()`.
+        let all_snaps = self.position_snapshots();
         let mut rng = rand::rng();
-        let mut inner = traffic.lock();
-        // Move.
-        for slot in 0..inner.slots.len() {
-            if !inner.slots[slot].controlled {
-                continue;
-            }
-            for index in 0..inner.slots[slot].states.len() {
-                let r = StateRef {
-                    slot: slot as u8,
-                    index: index as u16,
-                };
-                let (old, alive) = {
-                    // Disjoint fields, so the tuning is borrowed, not copied.
-                    let AiSlot { tuning, states, .. } = &mut inner.slots[slot];
-                    let state = &mut states[index];
-                    if !state.initialized {
-                        continue;
-                    }
-                    let old = state.point;
-                    let world = World {
-                        spline: &traffic.spline,
-                        params: &params,
-                        tuning,
-                        now,
-                        slowest_at: &|_| None,
-                        players: &[],
-                    };
-                    (old, state.update(&world, rain, &mut rng))
-                };
-                if alive {
-                    inner.reposition(r, Some(old));
-                } else {
-                    tracing::trace!(car = slot, "AI car reached the end of its lane");
-                    inner.slowest[old as usize] = inner.slowest[old as usize].filter(|x| *x != r);
-                    inner.slots[slot].states[index].initialized = false;
-                }
-            }
-        }
-        // Send.
-        let receivers: Vec<(usize, PositionUpdate)> = ready
-            .iter()
-            .enumerate()
-            .filter_map(|(i, r)| r.view.map(|p| (i, p)))
-            .collect();
-        // What each receiver gets this tick, sent once the lock is dropped.
+        let mut color_updates: Vec<(Arc<Client>, u8, [u8; 4])> = Vec::new();
         let mut outgoing: Vec<Vec<MegaEntry>> = Vec::new();
         outgoing.resize_with(ready.len(), Vec::new);
-        let bubble = Bubble::new(&self.live().extra);
-        let two_way = traffic.params().two_way_traffic;
-        let min_state_d2 = traffic.params().min_state_distance_meters.powi(2);
-        // The players' cars, ranked with each receiver's AI cars below.
-        let snaps: Vec<_> = self
-            .position_snapshots()
-            .into_iter()
-            .filter(|s| {
-                !inner
-                    .slots
-                    .get(usize::from(s.id))
-                    .is_some_and(|slot| slot.controlled)
-            })
-            .collect();
-        for (ri, receiver_pos) in &receivers {
-            let receiver = &ready[*ri];
-            if receiver.addr.is_none() {
-                continue;
+        {
+            let mut inner = traffic.lock();
+            let density = inner.density;
+            // Move.
+            for slot in 0..inner.slots.len() {
+                if !inner.slots[slot].controlled {
+                    continue;
+                }
+                for index in 0..inner.slots[slot].states.len() {
+                    let r = StateRef {
+                        slot: slot as u8,
+                        index: index as u16,
+                    };
+                    let (old, alive) = {
+                        // Disjoint fields, so the tuning is borrowed, not copied.
+                        let AiSlot { tuning, states, .. } = &mut inner.slots[slot];
+                        let state = &mut states[index];
+                        if !state.initialized {
+                            continue;
+                        }
+                        let old = state.point;
+                        let world = World {
+                            spline: &traffic.spline,
+                            params: &params,
+                            tuning,
+                            now,
+                            density,
+                            slowest_at: &|_| None,
+                            players: &[],
+                        };
+                        (old, state.update(&world, rain, &mut rng))
+                    };
+                    if alive {
+                        inner.reposition(r, Some(old));
+                    } else {
+                        tracing::trace!(car = slot, "AI car reached the end of its lane");
+                        inner.slowest[old as usize] =
+                            inner.slowest[old as usize].filter(|x| *x != r);
+                        inner.slots[slot].states[index].initialized = false;
+                    }
+                }
             }
-            let to = usize::from(receiver.session_id);
-            // Each slot's car this receiver sees.
-            let seen_cars: Vec<(usize, usize, f32)> = inner
-                .slots
-                .iter()
-                .enumerate()
-                .filter(|(_, slot)| slot.controlled)
-                .filter_map(|(slot_id, slot)| {
-                    let index = best_state_for(&slot.states, receiver_pos, two_way, min_state_d2)?;
+            // Send.
+            // The players' cars, ranked with each receiver's AI cars below.
+            let snaps: Vec<_> = all_snaps
+                .into_iter()
+                .filter(|s| {
+                    !inner
+                        .slots
+                        .get(usize::from(s.id))
+                        .is_some_and(|slot| slot.controlled)
+                })
+                .collect();
+            let mut seen_cars: Vec<(usize, usize, f32)> = Vec::new();
+            let mut ai: Vec<(u8, f32)> = Vec::new();
+            let mut priority_buf: Vec<(u8, Option<f32>, bool)> = Vec::new();
+            for (ri, receiver) in ready.iter().enumerate() {
+                let Some(receiver_pos) = receiver.view else {
+                    continue;
+                };
+                if receiver.addr.is_none() {
+                    continue;
+                }
+                let to = usize::from(receiver.session_id);
+                // Each slot's car this receiver sees.
+                seen_cars.clear();
+                ai.clear();
+                for (slot_id, slot) in inner.slots.iter().enumerate() {
+                    if !slot.controlled {
+                        continue;
+                    }
+                    let Some(index) =
+                        best_state_for(&slot.states, &receiver_pos, two_way, min_state_d2)
+                    else {
+                        continue;
+                    };
                     let d2 = slot.states[index]
                         .status
                         .position
                         .distance_squared(receiver_pos.position);
-                    Some((slot_id, index, d2))
-                })
-                .collect();
-            // One ranking of every car, players' and AI, sets both rates.
-            let ai: Vec<(u8, f32)> = seen_cars
-                .iter()
-                .map(|&(slot_id, _, d2)| (slot_id as u8, d2))
-                .collect();
-            update_position_priorities(
-                receiver.session_id,
-                Some(receiver_pos.position),
-                &mut receiver.client.decimation.lock().priority,
-                &snaps,
-                &ai,
-                bubble,
-            );
-            for &(slot_id, index, _) in &seen_cars {
-                let slot = &mut inner.slots[slot_id];
-                let state = &slot.states[index];
-                let status = state.status;
-                // A receiver seeing a different car of this slot gets its paint.
-                let seen = Some((index, state.spawn_counter));
-                if slot.color_changes && slot.last_seen[to] != seen {
-                    slot.last_seen[to] = seen;
-                    self.send_car_color(&receiver.client, slot_id as u8, state.color);
+                    seen_cars.push((slot_id, index, d2));
+                    ai.push((slot_id as u8, d2));
                 }
-                // The number advances on a skipped update too, so the game
-                // reads the gap as the time that passed: it paces a state's
-                // timestamp by gap x send interval.
-                let sequence = slot.sequence[to];
-                slot.sequence[to] = sequence.wrapping_add(1);
-                if receiver.client.skip_position(slot_id as u8) {
-                    continue;
+                // One ranking of every car, players' and AI, sets both rates.
+                update_position_priorities_with_buf(
+                    receiver.session_id,
+                    Some(receiver_pos.position),
+                    &mut receiver.client.decimation.lock().priority,
+                    &snaps,
+                    &ai,
+                    bubble,
+                    &mut priority_buf,
+                );
+                for &(slot_id, index, _) in &seen_cars {
+                    let slot = &mut inner.slots[slot_id];
+                    let state = &slot.states[index];
+                    let status = state.status;
+                    // A receiver seeing a different car of this slot gets its paint.
+                    let seen = Some((index, state.spawn_counter));
+                    if slot.color_changes && slot.last_seen[to] != seen {
+                        slot.last_seen[to] = seen;
+                        // Deferred until after `traffic.lock()` is dropped: `send_tcp`
+                        // can call `disconnect` → `traffic_on_leave` on a full queue.
+                        color_updates.push((
+                            Arc::clone(&receiver.client),
+                            slot_id as u8,
+                            state.color,
+                        ));
+                    }
+                    // The number advances on a skipped update too, so the game
+                    // reads the gap as the time that passed: it paces a state's
+                    // timestamp by gap x send interval.
+                    let sequence = slot.sequence[to];
+                    slot.sequence[to] = sequence.wrapping_add(1);
+                    if receiver.client.skip_position(slot_id as u8) {
+                        continue;
+                    }
+                    let pos = PositionUpdate {
+                        sequence_id: sequence,
+                        timestamp: 0,
+                        position: status.position,
+                        rotation: status.rotation,
+                        velocity: status.velocity,
+                        tyre_angular_speed: [status.tyre_angular_speed; 4],
+                        steer_angle: 127,
+                        wheel_angle: 127,
+                        engine_rpm: status.engine_rpm,
+                        gear: 2,
+                        status_flags: status.status_flags,
+                        performance_delta: 0,
+                        gas: 0,
+                        normalized_pos: 0.0,
+                    };
+                    outgoing[ri].push(MegaEntry {
+                        session_id: slot_id as u8,
+                        // Server clock → receiver clock (docs/03 0x46).
+                        timestamp: (status.timestamp - receiver.offset) as u32,
+                        ping: 0,
+                        pos,
+                    });
                 }
-                let pos = PositionUpdate {
-                    sequence_id: sequence,
-                    timestamp: 0,
-                    position: status.position,
-                    rotation: status.rotation,
-                    velocity: status.velocity,
-                    tyre_angular_speed: [status.tyre_angular_speed; 4],
-                    steer_angle: 127,
-                    wheel_angle: 127,
-                    engine_rpm: status.engine_rpm,
-                    gear: 2,
-                    status_flags: status.status_flags,
-                    performance_delta: 0,
-                    gas: 0,
-                    normalized_pos: 0.0,
-                };
-                outgoing[*ri].push(MegaEntry {
-                    session_id: slot_id as u8,
-                    // Server clock → receiver clock (docs/03 0x46).
-                    timestamp: (status.timestamp - receiver.offset) as u32,
-                    ping: 0,
-                    pos,
-                });
             }
         }
-        drop(inner);
+        for (client, slot_id, color) in color_updates {
+            self.send_car_color(&client, slot_id, color);
+        }
         // Each receiver's far players (`BatchFarPositions`) ride in its AI
         // cars' 0x48s; with no AI to share, they go out on their own.
         for ((receiver, entries), held) in ready.iter().zip(&mut outgoing).zip(far) {
@@ -687,48 +680,58 @@ impl Server {
             })
             .collect();
         let mut rng = rand::rng();
-        let mut inner = traffic.lock();
-        // A copy of what each point's slowest car looks like from behind, so
-        // one car can be changed while the others are read. Keyed by point,
-        // since only the few occupied points matter.
-        let mut views: std::collections::HashMap<u32, Obstacle> = std::collections::HashMap::new();
-        for slot in &inner.slots {
-            for state in slot.states.iter().filter(|s| s.initialized) {
-                if let Some((r, s)) = inner.slowest_at(state.point) {
-                    let tuning = &inner.slots[usize::from(r.slot)].tuning;
-                    views.insert(state.point, s.as_obstacle(tuning));
+        let debug_packets = {
+            let mut inner = traffic.lock();
+            let density = inner.density;
+            // A copy of what each point's slowest car looks like from behind, so
+            // one car can be changed while the others are read. Keyed by point,
+            // since only the few occupied points matter.
+            let mut views: std::collections::HashMap<u32, Obstacle> =
+                std::collections::HashMap::new();
+            for slot in &inner.slots {
+                for state in slot.states.iter().filter(|s| s.initialized) {
+                    if let Some((r, s)) = inner.slowest_at(state.point) {
+                        let tuning = &inner.slots[usize::from(r.slot)].tuning;
+                        views.insert(state.point, s.as_obstacle(tuning));
+                    }
                 }
             }
-        }
-        let slowest_at = |p: u32| views.get(&p).copied();
-        for slot in inner.slots.iter_mut() {
-            if !slot.controlled {
-                continue;
+            let slowest_at = |p: u32| views.get(&p).copied();
+            for slot in inner.slots.iter_mut() {
+                if !slot.controlled {
+                    continue;
+                }
+                let AiSlot { tuning, states, .. } = slot;
+                for state in states.iter_mut() {
+                    let world = World {
+                        spline: &traffic.spline,
+                        params: &params,
+                        tuning,
+                        now,
+                        density,
+                        slowest_at: &slowest_at,
+                        players: &players,
+                    };
+                    state.detect_obstacles(&world, &mut rng);
+                }
             }
-            let AiSlot { tuning, states, .. } = slot;
-            for state in states.iter_mut() {
-                let world = World {
-                    spline: &traffic.spline,
-                    params: &params,
-                    tuning,
-                    now,
-                    slowest_at: &slowest_at,
-                    players: &players,
-                };
-                state.detect_obstacles(&world, &mut rng);
+            if params.debug {
+                self.build_traffic_debug(&inner)
+            } else {
+                Vec::new()
             }
-        }
-        if traffic.params().debug {
-            self.send_traffic_debug(&inner);
+        };
+        for (client, packet) in debug_packets {
+            self.send_tcp(&client, &packet);
         }
     }
 
-    /// AiParams.Debug: each CSP player gets, for every AI slot, the speeds
-    /// and gap of its car nearest them, as the `ai_debug` Lua event that
-    /// the built-in ai_debug.lua draws.
-    fn send_traffic_debug(&self, inner: &TrafficInner) {
+    /// AiParams.Debug: builds `ai_debug` Lua packets for each CSP player so
+    /// they can be sent after `traffic.lock()` is released.
+    fn build_traffic_debug(&self, inner: &TrafficInner) -> Vec<(Arc<Client>, Vec<u8>)> {
+        let mut out = Vec::new();
         if !self.cfg.extra.enable_client_messages {
-            return;
+            return out;
         }
         let kmh = |ms: f32| (ms * 3.6).clamp(0.0, 255.0) as u8;
         for player in self.traffic_players() {
@@ -779,9 +782,10 @@ impl Server {
                 w.raw(&max);
                 w.raw(&ids);
                 w.raw(&target);
-                self.send_tcp(&client, w.bytes());
+                out.push((Arc::clone(&client), w.into_bytes()));
             }
         }
+        out
     }
 
     /// The spawner, at AiBehaviorUpdateIntervalHz: despawns cars far from
@@ -793,208 +797,209 @@ impl Server {
         let params = traffic.params();
         let spline = &traffic.spline;
         let views = self.traffic_players();
+        let connected = self.connected_count();
+        // Precompute each player's nearest spline point before taking `traffic.lock()`.
+        let player_splines: Vec<Option<(u32, f32)>> = views
+            .iter()
+            .map(|p| spline.world_to_spline(p.position))
+            .collect();
         let mut rng = rand::rng();
-        let mut inner = traffic.lock();
-        self.update_traffic_density(traffic, &mut inner);
+        let (connect, disconnect) = {
+            let mut inner = traffic.lock();
+            if self.update_traffic_density(&params, &mut inner) {
+                adjust_overbooking_inner(&params, connected, &mut inner);
+            }
 
-        // Players eligible to spawn traffic: active, and (unless configured
-        // otherwise) driving with their lane.
-        let mut players: Vec<PlayerView> = Vec::new();
-        for p in &views {
-            let entry = self.entry_cars[usize::from(p.session_id)].last_position();
-            let track = &mut inner.players[usize::from(p.session_id)];
-            if let Some(pos) = entry {
-                let inputs = (pos.status_flags, pos.gas, pos.steer_angle);
-                if inputs != track.inputs || track.last_active == 0 {
-                    track.inputs = inputs;
-                    track.last_active = now;
+            // Players eligible to spawn traffic: active, and (unless configured
+            // otherwise) driving with their lane.
+            let mut players: Vec<(PlayerView, Option<(u32, f32)>)> = Vec::new();
+            for (p, nearest) in views.iter().zip(&player_splines) {
+                let entry = self.entry_cars[usize::from(p.session_id)].last_position();
+                let track = &mut inner.players[usize::from(p.session_id)];
+                if let Some(pos) = entry {
+                    let inputs = (pos.status_flags, pos.gas, pos.steer_angle);
+                    if inputs != track.inputs || track.last_active == 0 {
+                        track.inputs = inputs;
+                        track.last_active = now;
+                    }
+                }
+                if now - track.last_active >= params.player_afk_timeout_seconds * 1000 {
+                    continue;
+                }
+                let right_way =
+                    nearest.is_some_and(|(id, _)| spline.forward(id).dot(p.velocity) > 0.0);
+                if params.two_way_traffic || params.wrong_way_traffic || right_way {
+                    players.push((*p, *nearest));
                 }
             }
-            if now - track.last_active >= params.player_afk_timeout_seconds * 1000 {
-                continue;
-            }
-            let right_way = spline
-                .world_to_spline(p.position)
-                .is_some_and(|(id, _)| spline.forward(id).dot(p.velocity) > 0.0);
-            if params.two_way_traffic || params.wrong_way_traffic || right_way {
-                players.push(*p);
-            }
-        }
 
-        // Despawn unsafe duplicates, sort out the free states.
-        let min_state_d2 = params.min_state_distance_meters.powi(2);
-        let mut alive: Vec<StateRef> = Vec::new();
-        let mut free: Vec<StateRef> = Vec::new();
-        for slot in 0..inner.slots.len() {
-            if !inner.slots[slot].controlled {
-                continue;
-            }
-            let states = &inner.slots[slot].states;
-            let mut close: Vec<usize> = Vec::new();
-            for i in 0..states.len() {
-                for j in 0..states.len() {
-                    let (a, b) = (&states[i], &states[j]);
-                    if i != j
-                        && a.initialized
-                        && b.initialized
-                        && a.status.position.distance_squared(b.status.position) < min_state_d2
-                        && (params.two_way_traffic
-                            || a.status.velocity.dot(b.status.velocity) > 0.0)
-                    {
-                        close.push(i);
+            // Despawn unsafe duplicates (keeping one of each overlapping pair),
+            // and sort out the free states.
+            let min_state_d2 = params.min_state_distance_meters.powi(2);
+            let mut alive: Vec<StateRef> = Vec::new();
+            let mut free: Vec<StateRef> = Vec::new();
+            for slot in 0..inner.slots.len() {
+                if !inner.slots[slot].controlled {
+                    continue;
+                }
+                let states = &inner.slots[slot].states;
+                let mut marked = vec![false; states.len()];
+                for i in 0..states.len() {
+                    if marked[i] || !states[i].initialized {
+                        continue;
+                    }
+                    for j in (i + 1)..states.len() {
+                        if marked[j] || !states[j].initialized {
+                            continue;
+                        }
+                        let (a, b) = (&states[i], &states[j]);
+                        if a.status.position.distance_squared(b.status.position) < min_state_d2
+                            && (params.two_way_traffic
+                                || a.status.velocity.dot(b.status.velocity) > 0.0)
+                        {
+                            marked[j] = true;
+                        }
+                    }
+                }
+                for (i, drop_it) in marked.into_iter().enumerate() {
+                    if drop_it {
+                        inner.despawn(StateRef {
+                            slot: slot as u8,
+                            index: i as u16,
+                        });
+                    }
+                }
+                for (i, s) in inner.slots[slot].states.iter().enumerate() {
+                    let r = StateRef {
+                        slot: slot as u8,
+                        index: i as u16,
+                    };
+                    if s.initialized {
+                        alive.push(r);
+                    } else {
+                        free.push(r);
                     }
                 }
             }
-            for i in close {
-                inner.despawn(StateRef {
-                    slot: slot as u8,
-                    index: i as u16,
-                });
-            }
-            for (i, s) in inner.slots[slot].states.iter().enumerate() {
-                let r = StateRef {
-                    slot: slot as u8,
-                    index: i as u16,
+
+            // Each live car's distance to its nearest player (looking ahead of
+            // the player), and each player's to its nearest car.
+            let offsets: Vec<Vec3> = players
+                .iter()
+                .map(|(p, _)| {
+                    if p.velocity == Vec3::default() {
+                        p.position
+                    } else {
+                        p.position
+                            + p.velocity.normalize_or_zero() * params.player_position_offset_meters
+                    }
+                })
+                .collect();
+            let mut car_to_player: Vec<(StateRef, f32)> = Vec::new();
+            let mut player_to_car: Vec<f32> = vec![f32::MAX; players.len()];
+            for &r in &alive {
+                let Some(state) = inner.state(r) else {
+                    continue;
                 };
-                if s.initialized {
-                    alive.push(r);
-                } else {
+                let mut nearest = f32::MAX;
+                for (j, offset) in offsets.iter().enumerate() {
+                    let d2 = state.status.position.distance_squared(*offset);
+                    nearest = nearest.min(d2);
+                    player_to_car[j] = player_to_car[j].min(d2);
+                }
+                car_to_player.push((r, nearest));
+            }
+            // Furthest first, so the cars nobody sees are reused first.
+            car_to_player.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let radius2 = params.player_radius_meters.powi(2);
+            for (r, d2) in car_to_player {
+                let protected = inner
+                    .state(r)
+                    .is_some_and(|s| now <= s.spawn_protection_ends);
+                if d2 > radius2 && !protected {
                     free.push(r);
                 }
             }
-        }
+            if !alive.is_empty() && !players.is_empty() {
+                // Players far from any traffic first.
+                let mut order: Vec<usize> = (0..players.len()).collect();
+                order.sort_by(|&a, &b| player_to_car[b].total_cmp(&player_to_car[a]));
+                players = order.into_iter().map(|i| players[i]).collect();
+            } else {
+                players.shuffle(&mut rng);
+            }
 
-        // Each live car's distance to its nearest player (looking ahead of
-        // the player), and each player's to its nearest car.
-        let offsets: Vec<Vec3> = players
-            .iter()
-            .map(|p| {
-                if p.velocity == Vec3::default() {
-                    p.position
-                } else {
-                    p.position
-                        + p.velocity.normalize_or_zero() * params.player_position_offset_meters
-                }
-            })
-            .collect();
-        let mut car_to_player: Vec<(StateRef, f32)> = Vec::new();
-        let mut player_to_car: Vec<f32> = vec![f32::MAX; players.len()];
-        for &r in &alive {
-            let Some(state) = inner.state(r) else {
-                continue;
+            // Free cars above their slot's target are retired, not respawned.
+            let over_target = |inner: &TrafficInner, r: &StateRef| {
+                usize::from(r.index) >= inner.slots[usize::from(r.slot)].target_count
             };
-            let mut nearest = f32::MAX;
-            for (j, offset) in offsets.iter().enumerate() {
-                let d2 = state.status.position.distance_squared(*offset);
-                nearest = nearest.min(d2);
-                player_to_car[j] = player_to_car[j].min(d2);
+            for r in &free {
+                if over_target(&inner, r) {
+                    inner.despawn(*r);
+                }
             }
-            car_to_player.push((r, nearest));
-        }
-        // Furthest first, so the cars nobody sees are reused first.
-        car_to_player.sort_by(|a, b| b.1.total_cmp(&a.1));
-        let radius2 = params.player_radius_meters.powi(2);
-        for (r, d2) in car_to_player {
-            let protected = inner
-                .state(r)
-                .is_some_and(|s| now <= s.spawn_protection_ends);
-            if d2 > radius2 && !protected {
-                free.push(r);
-            }
-        }
-        if !alive.is_empty() && !players.is_empty() {
-            // Players far from any traffic first.
-            let mut order: Vec<usize> = (0..players.len()).collect();
-            order.sort_by(|&a, &b| player_to_car[b].total_cmp(&player_to_car[a]));
-            players = order.into_iter().map(|i| players[i]).collect();
-        } else {
-            players.shuffle(&mut rng);
-        }
+            free.retain(|r| !over_target(&inner, r));
 
-        // Free cars above their slot's target are retired, not respawned.
-        let over_target = |inner: &TrafficInner, r: &StateRef| {
-            usize::from(r.index) >= inner.slots[usize::from(r.slot)].target_count
-        };
-        for r in &free {
-            if over_target(&inner, r) {
-                inner.despawn(*r);
-            }
-        }
-        free.retain(|r| !over_target(&inner, r));
-
-        let mut choices = JunctionChoices::forgetful();
-        while !players.is_empty() && !free.is_empty() {
-            let mut found = None;
-            while found.is_none() && !players.is_empty() {
-                let pick = random_weighted(&mut rng, players.len());
-                let player = players.remove(pick);
-                found = spawn_point(traffic, &inner, &mut choices, &player, &views, &mut rng);
-            }
-            let Some(point) = found else { continue };
-            if choices.next(spline, point, 1, &mut rng).is_none() {
-                continue;
-            }
-            let behind = nearest_on_road(traffic, &inner, &mut choices, point, false, &mut rng);
-            let ahead = nearest_on_road(traffic, &inner, &mut choices, point, true, &mut rng);
-            let mut spawned = None;
-            for (n, &r) in free.iter().enumerate() {
-                if !can_spawn(traffic, &inner, r, point, behind, ahead) {
+            let density = inner.density;
+            let mut choices = JunctionChoices::forgetful();
+            while !players.is_empty() && !free.is_empty() {
+                let mut found = None;
+                while found.is_none() && !players.is_empty() {
+                    let pick = random_weighted(&mut rng, players.len());
+                    let (player, nearest) = players.remove(pick);
+                    found = spawn_point(
+                        spline,
+                        &params,
+                        &inner,
+                        &mut choices,
+                        &player,
+                        nearest,
+                        &views,
+                        &mut rng,
+                    );
+                }
+                let Some(point) = found else { continue };
+                if choices.next(spline, point, 1, &mut rng).is_none() {
                     continue;
                 }
-                let slot = usize::from(r.slot);
-                let tuning = inner.slots[slot].tuning.clone();
-                let old = inner
-                    .state(r)
-                    .and_then(|s| s.initialized.then_some(s.point));
-                inner.despawn(r);
-                let world = World {
-                    spline,
-                    params: &params,
-                    tuning: &tuning,
-                    now,
-                    slowest_at: &|_| None,
-                    players: &[],
-                };
-                let ok = inner.slots[slot].states[usize::from(r.index)]
-                    .teleport(&world, point, &mut rng);
-                if ok {
-                    inner.reposition(r, old);
-                } else {
-                    inner.slots[slot].states[usize::from(r.index)].initialized = false;
+                let behind = nearest_on_road(spline, &inner, &mut choices, point, false, &mut rng);
+                let ahead = nearest_on_road(spline, &inner, &mut choices, point, true, &mut rng);
+                let mut spawned = None;
+                for (n, &r) in free.iter().enumerate() {
+                    if !can_spawn(spline, &params, &inner, r, point, behind, ahead) {
+                        continue;
+                    }
+                    let slot = usize::from(r.slot);
+                    let tuning = inner.slots[slot].tuning.clone();
+                    let old = inner
+                        .state(r)
+                        .and_then(|s| s.initialized.then_some(s.point));
+                    inner.despawn(r);
+                    let world = World {
+                        spline,
+                        params: &params,
+                        tuning: &tuning,
+                        now,
+                        density,
+                        slowest_at: &|_| None,
+                        players: &[],
+                    };
+                    let ok = inner.slots[slot].states[usize::from(r.index)]
+                        .teleport(&world, point, &mut rng);
+                    if ok {
+                        inner.reposition(r, old);
+                    } else {
+                        inner.slots[slot].states[usize::from(r.index)].initialized = false;
+                    }
+                    spawned = Some(n);
+                    break;
                 }
-                spawned = Some(n);
-                break;
+                if let Some(n) = spawned {
+                    free.remove(n);
+                }
             }
-            if let Some(n) = spawned {
-                free.remove(n);
-            }
-        }
-        self.trim_states(traffic, &mut inner);
-    }
-
-    /// Drops free states above each slot's target, and announces or retires
-    /// the slot's car to clients as it gains or loses its last state.
-    fn trim_states(&self, traffic: &Traffic, inner: &mut TrafficInner) {
-        let mut connect: Vec<u8> = Vec::new();
-        let mut disconnect: Vec<u8> = Vec::new();
-        for (id, slot) in inner.slots.iter_mut().enumerate() {
-            if !slot.controlled {
-                continue;
-            }
-            while slot.states.len() > slot.target_count
-                && slot.states.last().is_some_and(|s| !s.initialized)
-            {
-                slot.states.pop();
-            }
-            let any = slot.states.iter().any(|s| s.initialized);
-            if any && !slot.announced {
-                slot.announced = true;
-                connect.push(id as u8);
-            } else if !any && slot.announced && slot.states.is_empty() {
-                slot.announced = false;
-                disconnect.push(id as u8);
-            }
-        }
+            trim_states_inner(&mut inner)
+        };
         for id in connect {
             self.broadcast_named_car_connected(id, &traffic.ai_name(id));
         }
@@ -1003,11 +1008,11 @@ impl Server {
         }
     }
 
-    /// AiParams.HourlyTrafficDensity, by the in-game hour.
-    fn update_traffic_density(&self, traffic: &Traffic, inner: &mut TrafficInner) {
-        let params = traffic.params();
+    /// AiParams.HourlyTrafficDensity, by the in-game hour. Reports whether the
+    /// density changed.
+    fn update_traffic_density(&self, params: &AiParams, inner: &mut TrafficInner) -> bool {
         let Some(hourly) = &params.hourly_traffic_density else {
-            return;
+            return false;
         };
         let hour = match &self.weatherfx {
             Some(fx) => fx.hour_of_day(),
@@ -1020,7 +1025,10 @@ impl Server {
         let low = hour.floor() as usize % 24;
         let high = (low + 1) % 24;
         let t = (hour - hour.floor()) as f32;
-        inner.density = hourly[low] + (hourly[high] - hourly[low]) * t;
+        let next = hourly[low] + (hourly[high] - hourly[low]) * t;
+        let changed = (next - inner.density).abs() > 1e-4;
+        inner.density = next;
+        changed
     }
 
     /// A player's car hit AI slot `target`: its car nearest the player stops
@@ -1064,27 +1072,82 @@ impl Server {
             move || server.traffic_obstacles(),
         );
         let hz = traffic.params().ai_behavior_update_interval_hz.max(1) as u64;
+        let period_ms = (1000 / hz).max(1);
         let server = Arc::clone(self);
-        self.spawn_ticker(std::time::Duration::from_millis(1000 / hz), move || {
+        self.spawn_ticker(std::time::Duration::from_millis(period_ms), move || {
             server.traffic_spawn()
         });
     }
 }
 
+fn adjust_overbooking_inner(params: &AiParams, players: usize, inner: &mut TrafficInner) {
+    let density = inner.density;
+    let ai_slots: Vec<usize> = (0..inner.slots.len())
+        .filter(|&i| inner.slots[i].controlled)
+        .collect();
+    if ai_slots.is_empty() {
+        return;
+    }
+    let per_player =
+        ((params.ai_per_player_target_count as f32 * density).round() as usize).min(ai_slots.len());
+    let target = (players * per_player).min(params.max_ai_target_count.max(0) as usize);
+    let each = target / ai_slots.len();
+    let rest = target % ai_slots.len();
+    tracing::debug!(players, slots = ai_slots.len(), target, "AI overbooking");
+    for (n, &i) in ai_slots.iter().enumerate() {
+        let slot = &mut inner.slots[i];
+        let mut count = if n < rest { each + 1 } else { each };
+        if let Some(max) = slot.tuning.max_overbooking {
+            count = count.min(max);
+        }
+        while slot.states.len() < count {
+            slot.states.push(AiState::default());
+        }
+        slot.target_count = count;
+    }
+}
+
+/// Drops free states above each slot's target, returning the slot ids to
+/// announce (connect) and retire (disconnect) after releasing `traffic.lock()`.
+fn trim_states_inner(inner: &mut TrafficInner) -> (Vec<u8>, Vec<u8>) {
+    let mut connect: Vec<u8> = Vec::new();
+    let mut disconnect: Vec<u8> = Vec::new();
+    for (id, slot) in inner.slots.iter_mut().enumerate() {
+        if !slot.controlled {
+            continue;
+        }
+        while slot.states.len() > slot.target_count
+            && slot.states.last().is_some_and(|s| !s.initialized)
+        {
+            slot.states.pop();
+        }
+        let any = slot.states.iter().any(|s| s.initialized);
+        if any && !slot.announced {
+            slot.announced = true;
+            connect.push(id as u8);
+        } else if !any && slot.announced && slot.states.is_empty() {
+            slot.announced = false;
+            disconnect.push(id as u8);
+        }
+    }
+    (connect, disconnect)
+}
+
 /// Where to spawn for `player`: a random distance ahead (or behind, if
 /// they drive against the lane), on a random lane, moved on until no car
 /// or player is too close.
+#[allow(clippy::too_many_arguments)]
 fn spawn_point(
-    traffic: &Traffic,
+    spline: &AiSpline,
+    params: &AiParams,
     inner: &TrafficInner,
     choices: &mut JunctionChoices,
     player: &PlayerView,
+    nearest: Option<(u32, f32)>,
     players: &[PlayerView],
     rng: &mut impl Rng,
 ) -> Option<u32> {
-    let spline = &traffic.spline;
-    let params = traffic.params();
-    let (nearest, d2) = spline.world_to_spline(player.position)?;
+    let (nearest, d2) = nearest?;
     if spline.point(nearest).next.is_none()
         || d2 > params.max_player_distance_to_ai_spline_meters.powi(2)
     {
@@ -1107,29 +1170,32 @@ fn spawn_point(
         };
     }
     let mut steps = 0;
-    while !position_safe(traffic, inner, players, point) {
+    while !position_safe(spline, params, inner, players, point) {
         point = choices.traverse(spline, point, direction * 5, rng)?;
+        point = random_lane(spline, point, rng);
         steps += 1;
         if steps > 1000 {
             return None;
         }
     }
-    Some(random_lane(spline, point, rng))
+    Some(point)
 }
 
 /// The first AI car within 50 m along the road from `point`.
 fn nearest_on_road(
-    traffic: &Traffic,
+    spline: &AiSpline,
     inner: &TrafficInner,
     choices: &mut JunctionChoices,
     point: u32,
     forward: bool,
     rng: &mut impl Rng,
 ) -> Option<StateRef> {
-    let spline = &traffic.spline;
     let mut travelled = 0.0;
     let mut at = point;
-    while travelled < SPAWN_NEIGHBOUR_SEARCH {
+    let max_steps = spline.points.len();
+    let mut steps = 0;
+    while travelled < SPAWN_NEIGHBOUR_SEARCH && steps < max_steps {
+        steps += 1;
         travelled += spline.point(at).length;
         at = if forward {
             choices.next(spline, at, 1, rng)?
@@ -1147,7 +1213,8 @@ fn nearest_on_road(
 /// target, far from its slot's other cars, and keeping both its own and
 /// its neighbours' gaps.
 fn can_spawn(
-    traffic: &Traffic,
+    spline: &AiSpline,
+    params: &AiParams,
     inner: &TrafficInner,
     r: StateRef,
     point: u32,
@@ -1155,16 +1222,14 @@ fn can_spawn(
     ahead: Option<StateRef>,
 ) -> bool {
     let slot = &inner.slots[usize::from(r.slot)];
-    if usize::from(r.index) >= slot.target_count
-        || !slot.tuning.allows_spawn_at(&traffic.spline, point)
-    {
+    if usize::from(r.index) >= slot.target_count || !slot.tuning.allows_spawn_at(spline, point) {
         return false;
     }
     let Some(me) = slot.states.get(usize::from(r.index)) else {
         return false;
     };
-    let at = traffic.spline.point(point).position;
-    let spawn_d2 = traffic.params().state_spawn_distance_meters.powi(2);
+    let at = spline.point(point).position;
+    let spawn_d2 = params.state_spawn_distance_meters.powi(2);
     for (i, other) in slot.states.iter().enumerate() {
         if i != usize::from(r.index)
             && other.initialized
@@ -1200,12 +1265,12 @@ impl PlayerView {
 
 /// No AI car keeps its gap over `point`, and no player is near it.
 fn position_safe(
-    traffic: &Traffic,
+    spline: &AiSpline,
+    params: &AiParams,
     inner: &TrafficInner,
     players: &[PlayerView],
     point: u32,
 ) -> bool {
-    let spline = &traffic.spline;
     let at = spline.point(point).position;
     for slot in &inner.slots {
         if !slot.controlled {
@@ -1220,10 +1285,7 @@ fn position_safe(
             }
         }
     }
-    let safety = traffic
-        .params()
-        .spawn_safety_distance_to_player_meters
-        .powi(2);
+    let safety = params.spawn_safety_distance_to_player_meters.powi(2);
     players
         .iter()
         .all(|p| p.position.distance_squared(at) >= safety)

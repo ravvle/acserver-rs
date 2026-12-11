@@ -18,10 +18,13 @@ const LIGHTS: u32 = 0x20;
 const HAZARDS: u32 = 0x2000;
 const HIGH_BEAMS_OFF: u32 = 0x4000;
 
-/// One race between two slots.
+/// One race between two slots, pinned to their drivers' Steam IDs so a new
+/// player reusing a freed slot cannot inherit an in-flight challenge.
 struct Race {
     challenger: u8,
+    challenger_guid: u64,
     challenged: u8,
+    challenged_guid: u64,
     /// A /race challenge must line up side by side; a flash one rolls.
     line_up_required: bool,
     started: std::sync::atomic::AtomicBool,
@@ -43,6 +46,9 @@ pub struct RaceChallenge {
 /// Every slot's state; shared so races can run as tasks.
 struct Races {
     slots: Mutex<Vec<Slot>>,
+    /// Set while a slot has pending flashes that need timeout decay, so
+    /// `on_position` skips locking on quiet updates.
+    flashing: [std::sync::atomic::AtomicBool; 256],
 }
 
 impl RaceChallenge {
@@ -52,6 +58,7 @@ impl RaceChallenge {
         RaceChallenge {
             races: Arc::new(Races {
                 slots: Mutex::new(slots),
+                flashing: std::array::from_fn(|_| std::sync::atomic::AtomicBool::new(false)),
             }),
         }
     }
@@ -93,7 +100,9 @@ impl Races {
             }
             let race = Arc::new(Race {
                 challenger: me,
+                challenger_guid: challenger.identity().steam_id(),
                 challenged: them,
+                challenged_guid: target.identity().steam_id(),
                 line_up_required: line_up,
                 started: false.into(),
             });
@@ -120,8 +129,11 @@ impl Races {
                 return;
             }
             plugin.clear(&race);
-            for id in [race.challenger, race.challenged] {
-                if let Some(c) = s.client_in(id) {
+            for (id, guid) in [
+                (race.challenger, race.challenger_guid),
+                (race.challenged, race.challenged_guid),
+            ] {
+                if let Some(c) = racer_client(&s, id, guid) {
                     s.send_chat_to(&c, "Race request has timed out.");
                 }
             }
@@ -175,15 +187,25 @@ impl Races {
     }
 }
 
+/// The client in `id` only if it is still the same driver (`guid`).
+fn racer_client(server: &Server, id: u8, guid: u64) -> Option<Arc<Client>> {
+    server
+        .client_in(id)
+        .filter(|c| c.identity().steam_id() == guid)
+}
+
 /// A slot's position while its original driver is still in it.
-fn position_of(server: &Server, id: u8) -> Option<PositionUpdate> {
-    server.client_in(id)?;
+fn position_of(server: &Server, id: u8, guid: u64) -> Option<PositionUpdate> {
+    racer_client(server, id, guid)?;
     server.entry_cars[usize::from(id)].last_position()
 }
 
 fn tell(server: &Server, race: &Race, message: &str) {
-    for id in [race.challenger, race.challenged] {
-        if let Some(c) = server.client_in(id) {
+    for (id, guid) in [
+        (race.challenger, race.challenger_guid),
+        (race.challenged, race.challenged_guid),
+    ] {
+        if let Some(c) = racer_client(server, id, guid) {
             server.send_chat_to(&c, message);
         }
     }
@@ -192,14 +214,18 @@ fn tell(server: &Server, race: &Race, message: &str) {
 /// Sends `message` to both, the higher ping first, so both see it at once.
 async fn tell_timed(server: &Server, race: &Race, message: &str) {
     let (Some(a), Some(b)) = (
-        server.client_in(race.challenger),
-        server.client_in(race.challenged),
+        racer_client(server, race.challenger, race.challenger_guid),
+        racer_client(server, race.challenged, race.challenged_guid),
     ) else {
         return;
     };
-    let (slow, fast) = if a.ping() > b.ping() { (a, b) } else { (b, a) };
+    let (pa, pb) = (a.ping(), b.ping());
+    let (slow, fast) = if pa > pb { (a, b) } else { (b, a) };
+    let gap_ms = u64::from(pa.abs_diff(pb));
     server.send_chat_to(&slow, message);
-    tokio::time::sleep(Duration::from_millis(u64::from(slow.ping() - fast.ping()))).await;
+    if gap_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(gap_ms)).await;
+    }
     server.send_chat_to(&fast, message);
 }
 
@@ -207,8 +233,8 @@ async fn tell_timed(server: &Server, race: &Race, message: &str) {
 /// or within 30 m (a flash challenge).
 fn lined_up(server: &Server, race: &Race) -> bool {
     let (Some(a), Some(b)) = (
-        position_of(server, race.challenger),
-        position_of(server, race.challenged),
+        position_of(server, race.challenger, race.challenger_guid),
+        position_of(server, race.challenged, race.challenged_guid),
     ) else {
         return false;
     };
@@ -230,14 +256,18 @@ fn lined_up(server: &Server, race: &Race) -> bool {
 }
 
 async fn run_race(server: &Server, race: &Race) {
-    let name = |id: u8| {
-        server
-            .client_in(id)
+    let name = |id: u8, guid: u64| {
+        racer_client(server, id, guid)
             .map(|c| c.name().to_string())
             .unwrap_or_default()
     };
-    let (challenger_name, challenged_name) = (name(race.challenger), name(race.challenged));
-    if server.client_in(race.challenger).is_none() || server.client_in(race.challenged).is_none() {
+    let (challenger_name, challenged_name) = (
+        name(race.challenger, race.challenger_guid),
+        name(race.challenged, race.challenged_guid),
+    );
+    if racer_client(server, race.challenger, race.challenger_guid).is_none()
+        || racer_client(server, race.challenged, race.challenged_guid).is_none()
+    {
         tell(server, race, "Opponent has disconnected.");
         return;
     }
@@ -273,17 +303,24 @@ async fn run_race(server: &Server, race: &Race) {
 
     let mut leader = race.challenger;
     let mut follower = race.challenged;
+    let guid_of = |id: u8| {
+        if id == race.challenger {
+            race.challenger_guid
+        } else {
+            race.challenged_guid
+        }
+    };
     let mut last_overtake = server.server_time_millis();
-    let mut last_leader_pos = position_of(server, leader)
+    let mut last_leader_pos = position_of(server, leader, guid_of(leader))
         .map(|p| p.position)
         .unwrap_or_default();
     loop {
         let (Some(a), Some(b)) = (
-            position_of(server, race.challenger),
-            position_of(server, race.challenged),
+            position_of(server, race.challenger, race.challenger_guid),
+            position_of(server, race.challenged, race.challenged_guid),
         ) else {
             // Whoever left loses.
-            if position_of(server, race.challenger).is_none() {
+            if position_of(server, race.challenger, race.challenger_guid).is_none() {
                 leader = race.challenged;
             } else {
                 leader = race.challenger;
@@ -320,7 +357,11 @@ async fn run_race(server: &Server, race: &Race) {
             tell(
                 server,
                 race,
-                &format!("{} has overtaken {}", name(leader), name(old)),
+                &format!(
+                    "{} has overtaken {}",
+                    name(leader, guid_of(leader)),
+                    name(old, guid_of(old))
+                ),
             );
             last_overtake = server.server_time_millis();
             last_leader_pos = leader_pos;
@@ -358,20 +399,26 @@ impl Plugin for RaceChallenge {
         p: &PositionUpdate,
     ) {
         let Some(old) = previous else { return };
-        let now = server.server_time_millis();
         let id = usize::from(client.session_id());
         let rising = |flag: u32| old.status_flags & flag == 0 && p.status_flags & flag != 0;
+        let flash = rising(LIGHTS) || rising(HIGH_BEAMS_OFF);
+        let hazard = rising(HAZARDS);
         let races = &self.races;
+        if !flash && !hazard && !races.flashing[id].load(Ordering::Relaxed) {
+            return;
+        }
+        let now = server.server_time_millis();
         let (accept, challenge) = {
             let mut slots = races.lock();
             let slot = &mut slots[id];
-            if rising(LIGHTS) || rising(HIGH_BEAMS_OFF) {
+            if flash {
                 slot.last_flash_ms = now;
                 slot.flashes += 1;
             }
             let accept = slot.race.as_ref().filter(|r| {
-                rising(HAZARDS)
+                hazard
                     && usize::from(r.challenged) == id
+                    && r.challenged_guid == client.identity().steam_id()
                     && !r.started.load(Ordering::SeqCst)
                     && !r.line_up_required
             });
@@ -387,6 +434,7 @@ impl Plugin for RaceChallenge {
                     challenge = true;
                 }
             }
+            races.flashing[id].store(slot.flashes > 0, Ordering::Relaxed);
             (accept, challenge)
         };
         if let Some(race) = accept {
@@ -436,9 +484,16 @@ impl Plugin for RaceChallenge {
     }
 
     fn on_disconnect(&self, _server: &Server, client: &Client) {
-        let mut slots = self.races.lock();
-        let slot = &mut slots[usize::from(client.session_id())];
-        slot.flashes = 0;
-        slot.race = None;
+        let id = usize::from(client.session_id());
+        self.races.flashing[id].store(false, Ordering::Relaxed);
+        let race = {
+            let mut slots = self.races.lock();
+            let slot = &mut slots[id];
+            slot.flashes = 0;
+            slot.race.take()
+        };
+        if let Some(race) = race {
+            self.races.clear(&race);
+        }
     }
 }

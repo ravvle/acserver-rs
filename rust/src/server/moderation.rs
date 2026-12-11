@@ -124,7 +124,11 @@ impl Server {
         if !self.live().extra.enable_anti_afk {
             return;
         }
-        let max_ms = self.live().extra.max_afk_time_minutes * 60_000;
+        let max_ms = self
+            .live()
+            .extra
+            .max_afk_time_minutes
+            .saturating_mul(60_000);
         let now = self.uptime_ms();
         for client in self.connected_clients() {
             if client.is_admin() || !client.has_sent_first_update.load(Ordering::SeqCst) {

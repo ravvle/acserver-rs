@@ -75,6 +75,17 @@ struct Replay {
     submitted: bool,
 }
 
+/// Tracks per-GUID rate limits and total bytes in `reports/` atomically
+/// across `admit` and `upload`.
+struct UploadQuota {
+    /// When each guid last uploaded, kept across reconnects so rejoining
+    /// does not lift `MIN_REPORT_INTERVAL`. Entries older than it are pruned.
+    last_upload: HashMap<u64, SystemTime>,
+    /// Cached byte count of `reports/`, initialized once at startup and updated
+    /// on writes (refreshed on disk only if full, inside `spawn_blocking`).
+    stored_bytes: u64,
+}
+
 pub struct Report {
     cfg: ReportConfiguration,
     /// In the upload URL, so only CSP (told it in the extra options) uploads.
@@ -85,9 +96,7 @@ pub struct Report {
     events: Mutex<VecDeque<AuditEvent>>,
     /// By guid.
     replays: Mutex<HashMap<u64, Replay>>,
-    /// When each guid last uploaded, kept across reconnects so rejoining
-    /// does not lift `MIN_REPORT_INTERVAL`. Entries older than it are pruned.
-    last_upload: Mutex<HashMap<u64, SystemTime>>,
+    quota: Mutex<UploadQuota>,
 }
 
 /// The bytes under `dir`, not following links.
@@ -130,6 +139,7 @@ impl Report {
             anyhow::bail!("ReportPlugin needs EnableCSP");
         }
         std::fs::create_dir_all(REPORTS_DIR)?;
+        let stored_bytes = dir_bytes(std::path::Path::new(REPORTS_DIR));
         Ok(Report {
             cfg,
             key: format!("{:032x}", rand::random::<u128>()),
@@ -137,7 +147,10 @@ impl Report {
             public_ip: server_cfg.public_ip,
             events: Mutex::new(VecDeque::new()),
             replays: Mutex::new(HashMap::new()),
-            last_upload: Mutex::new(HashMap::new()),
+            quota: Mutex::new(UploadQuota {
+                last_upload: HashMap::new(),
+                stored_bytes,
+            }),
         })
     }
 
@@ -162,10 +175,8 @@ impl Report {
         }
     }
 
-    /// The uploading client, or the refusal: a bad key or source, the
-    /// player's last clip too recent, or no room left on disk. Runs before
-    /// the body is read and again after.
-    fn check_upload(
+    /// Validates method, client identity, upload key, and peer IP.
+    fn check_auth(
         &self,
         server: &Server,
         request: &PluginRequest,
@@ -183,48 +194,76 @@ impl Report {
         let key_ok = request
             .query
             .get("key")
-            .is_some_and(|k| k.eq_ignore_ascii_case(&self.key));
+            .is_some_and(|k| crate::server::secret_equal(&k.to_ascii_lowercase(), &self.key));
         let same_host = request
             .peer
             .is_some_and(|ip| ip.is_loopback() || ip == client.peer.ip());
         if !key_ok || !same_host {
             return Err(PluginResponse::status(403));
         }
+        Ok(client)
+    }
+
+    /// Runs before the body is read: authenticates and atomically reserves the
+    /// per-GUID cooldown and an in-flight slot so concurrent requests cannot
+    /// bypass `MIN_REPORT_INTERVAL` or buffer unbounded RAM.
+    fn check_admit(
+        &self,
+        server: &Server,
+        request: &PluginRequest,
+    ) -> Result<Arc<Client>, PluginResponse> {
+        let client = self.check_auth(server, request)?;
         let guid = client.identity().steam_id();
         let now = SystemTime::now();
-        if let Some(last) = self.last_upload.lock().get(&guid)
-            && now.duration_since(*last).unwrap_or_default() < MIN_REPORT_INTERVAL
-        {
+        let mut q = self.quota.lock();
+        q.last_upload
+            .retain(|_, at| now.duration_since(*at).unwrap_or_default() < MIN_REPORT_INTERVAL);
+        if q.last_upload.contains_key(&guid) {
+            drop(q);
             server.send_chat_to(
                 &client,
                 "Please wait a moment before submitting another replay.",
             );
             return Err(PluginResponse::status(429));
         }
-        if dir_bytes(std::path::Path::new(REPORTS_DIR)) >= MAX_REPORTS_BYTES {
+        if q.stored_bytes >= MAX_REPORTS_BYTES {
             tracing::warn!(
                 dir = REPORTS_DIR,
                 "replay refused: the reports folder is full"
             );
             return Err(PluginResponse::status(507));
         }
+        q.last_upload.insert(guid, now);
         Ok(client)
     }
 
     fn upload(&self, server: &Server, request: &PluginRequest) -> PluginResponse {
-        let client = match self.check_upload(server, request) {
+        let client = match self.check_auth(server, request) {
             Ok(client) => client,
             Err(refusal) => return refusal,
         };
         let guid = client.identity().steam_id();
         let now = SystemTime::now();
+        let base = std::path::Path::new(REPORTS_DIR);
+        let body_len = request.body.len() as u64;
         {
-            let mut last = self.last_upload.lock();
-            last.retain(|_, at| now.duration_since(*at).unwrap_or_default() < MIN_REPORT_INTERVAL);
-            last.insert(guid, now);
+            let q = self.quota.lock();
+            if q.stored_bytes.saturating_add(body_len) > MAX_REPORTS_BYTES {
+                // Re-scan disk once in case a moderator cleared old reports.
+                drop(q);
+                let actual = dir_bytes(base);
+                let mut q = self.quota.lock();
+                q.stored_bytes = actual;
+                if q.stored_bytes.saturating_add(body_len) > MAX_REPORTS_BYTES {
+                    tracing::warn!(
+                        dir = REPORTS_DIR,
+                        "replay refused: the reports folder is full"
+                    );
+                    return PluginResponse::status(507);
+                }
+            }
         }
         let replay_id = format!("{:032x}", rand::random::<u128>());
-        let base = std::path::Path::new(REPORTS_DIR);
         let log = AuditLog {
             timestamp: unix(now),
             entry_list: server
@@ -234,14 +273,17 @@ impl Report {
                 .collect(),
             events: self.events.lock().iter().cloned().collect(),
         };
+        let json = serde_json::to_string_pretty(&log).unwrap_or_default();
+        let json_len = json.len() as u64;
         let written = std::fs::write(base.join(format!("{replay_id}.zip")), &request.body)
-            .and_then(|_| {
-                let json = serde_json::to_string_pretty(&log).unwrap_or_default();
-                std::fs::write(base.join(format!("{replay_id}.json")), json)
-            });
+            .and_then(|_| std::fs::write(base.join(format!("{replay_id}.json")), json));
         if let Err(err) = written {
             tracing::error!(%err, "saving a replay clip failed");
             return PluginResponse::status(500);
+        }
+        {
+            let mut q = self.quota.lock();
+            q.stored_bytes = q.stored_bytes.saturating_add(body_len + json_len);
         }
         self.replays.lock().insert(
             guid,
@@ -313,28 +355,42 @@ impl Plugin for Report {
             return None;
         }
         let reason = args.join(" ");
-        let mut replays = self.replays.lock();
-        let Some(replay) = replays.get_mut(&client.identity().steam_id()) else {
-            return Some(
-                "No replay submitted! Press Ctrl+Shift+S to send a replay (CSP 0.1.76+ required)"
-                    .to_string(),
-            );
+        let guid = client.identity().steam_id();
+        let replay_id = {
+            let mut replays = self.replays.lock();
+            let Some(replay) = replays.get_mut(&guid) else {
+                return Some(
+                    "No replay submitted! Press Ctrl+Shift+S to send a replay (CSP 0.1.76+ required)"
+                        .to_string(),
+                );
+            };
+            if replay.submitted {
+                return Some("You have already submitted your last replay.".to_string());
+            }
+            replay.submitted = true;
+            replay.id.clone()
         };
-        if replay.submitted {
-            return Some("You have already submitted your last replay.".to_string());
-        }
-        let path = std::path::Path::new(REPORTS_DIR).join(format!("{}.report.txt", replay.id));
+        let path = std::path::Path::new(REPORTS_DIR).join(format!("{replay_id}.report.txt"));
         let body = format!(
             "Reporter: {} ({})\nReason: {reason}\n",
             client.name(),
             client.identity().guid
         );
-        if let Err(err) = std::fs::write(&path, body) {
+        if let Err(err) = std::fs::write(&path, &body) {
             tracing::error!(%err, "saving a report failed");
+            if let Some(replay) = self.replays.lock().get_mut(&guid)
+                && replay.id == replay_id
+            {
+                replay.submitted = false;
+            }
             return Some("Your report could not be saved.".to_string());
         }
-        replay.submitted = true;
-        tracing::info!(name = client.name(), id = %replay.id, reason, "report received");
+        self.quota.lock().stored_bytes = self
+            .quota
+            .lock()
+            .stored_bytes
+            .saturating_add(body.len() as u64);
+        tracing::info!(name = client.name(), id = %replay_id, reason, "report received");
         Some("Your report has been submitted.".to_string())
     }
 
@@ -346,7 +402,7 @@ impl Plugin for Report {
         if request.path != "/report" {
             return None;
         }
-        self.check_upload(server, request).err()
+        self.check_admit(server, request).err()
     }
 
     fn http(&self, server: &Arc<Server>, request: &PluginRequest) -> Option<PluginResponse> {
@@ -405,7 +461,10 @@ mod tests {
             public_ip: public_ip.map(|ip| ip.parse().expect("ip")),
             events: Mutex::new(VecDeque::new()),
             replays: Mutex::new(HashMap::new()),
-            last_upload: Mutex::new(HashMap::new()),
+            quota: Mutex::new(UploadQuota {
+                last_upload: HashMap::new(),
+                stored_bytes: 0,
+            }),
         }
     }
 

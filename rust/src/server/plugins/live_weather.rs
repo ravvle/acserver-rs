@@ -43,9 +43,18 @@ impl LiveWeather {
             "https://api.openweathermap.org/data/2.5/weather?appid={}&units=metric&lat={lat}&lon={lon}",
             self.cfg.open_weather_map_api_key
         );
-        let response = server.http_client.get(&url).send().await?;
+        let response = server
+            .http_client
+            .get(&url)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(|e| anyhow::anyhow!("{}", e.without_url()))?;
         let ok = response.status().is_success();
-        let json: serde_json::Value = response.json().await?;
+        let json: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|e| anyhow::anyhow!("{}", e.without_url()))?;
         if !ok {
             anyhow::bail!(
                 "OpenWeatherMap returned error {}: {}",
@@ -130,7 +139,7 @@ impl Plugin for LiveWeather {
         };
         let s = Arc::clone(server);
         let shutdown = server.shutdown.clone();
-        let interval = Duration::from_secs(self.cfg.update_interval_minutes * 60);
+        let interval = Duration::from_secs(self.cfg.update_interval_minutes.saturating_mul(60));
         server.spawn_task(async move {
             loop {
                 if let Err(err) = self.update(&s, lat, lon).await {

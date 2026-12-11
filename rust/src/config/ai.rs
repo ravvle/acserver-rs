@@ -197,7 +197,7 @@ impl AiParams {
         if self.ai_behavior_update_interval_hz <= 0 {
             return Err("AiParams.AiBehaviorUpdateIntervalHz must be above 0".to_string());
         }
-        if self.lane_width_meters < 2.1 {
+        if !self.lane_width_meters.is_finite() || self.lane_width_meters < 2.1 {
             return Err("AiParams.LaneWidthMeters cannot be below 2.1".to_string());
         }
         if self.min_spawn_distance_points > self.max_spawn_distance_points
@@ -207,13 +207,79 @@ impl AiParams {
         {
             return Err("AiParams: a Min value is above its Max".to_string());
         }
-        if self.traffic_density <= 0.0 {
+        if !self.traffic_density.is_finite() || self.traffic_density <= 0.0 {
             return Err("AiParams.TrafficDensity must be above 0".to_string());
         }
-        if let Some(hourly) = &self.hourly_traffic_density
-            && hourly.len() != 24
+        if !self.default_deceleration.is_finite()
+            || self.default_deceleration <= 0.0
+            || !self.default_acceleration.is_finite()
+            || self.default_acceleration <= 0.0
+            || !self.max_speed_kph.is_finite()
+            || self.max_speed_kph <= 0.0
+            || !self.tyre_diameter_meters.is_finite()
+            || self.tyre_diameter_meters <= 0.0
+            || !self.cornering_brake_force_factor.is_finite()
+            || self.cornering_brake_force_factor <= 0.0
         {
-            return Err("AiParams.HourlyTrafficDensity must have 24 entries".to_string());
+            return Err("AiParams: physics rates, speed and tyre diameter must be > 0".to_string());
+        }
+        if let Some(hourly) = &self.hourly_traffic_density {
+            if hourly.len() != 24 {
+                return Err("AiParams.HourlyTrafficDensity must have 24 entries".to_string());
+            }
+            if hourly.iter().any(|&v| !v.is_finite() || v <= 0.0) {
+                return Err(
+                    "AiParams.HourlyTrafficDensity entries must be finite and > 0".to_string(),
+                );
+            }
+        }
+        for (lanes, o) in &self.lane_count_specific_overrides {
+            if o.min_ai_safety_distance_meters > o.max_ai_safety_distance_meters {
+                return Err(format!(
+                    "AiParams.LaneCountSpecificOverrides[{lanes}]: Min safety distance > Max"
+                ));
+            }
+        }
+        for o in &self.car_specific_overrides {
+            let model = &o.model;
+            if let (Some(min), Some(max)) = (
+                o.min_ai_safety_distance_meters,
+                o.max_ai_safety_distance_meters,
+            ) && min > max
+            {
+                return Err(format!(
+                    "AiParams.CarSpecificOverrides[{model}]: Min safety distance > Max"
+                ));
+            }
+            if let (Some(min), Some(max)) = (
+                o.min_spawn_protection_time_seconds,
+                o.max_spawn_protection_time_seconds,
+            ) && min > max
+            {
+                return Err(format!(
+                    "AiParams.CarSpecificOverrides[{model}]: Min spawn protection > Max"
+                ));
+            }
+            if let (Some(min), Some(max)) = (
+                o.min_collision_stop_time_seconds,
+                o.max_collision_stop_time_seconds,
+            ) && min > max
+            {
+                return Err(format!(
+                    "AiParams.CarSpecificOverrides[{model}]: Min collision stop > Max"
+                ));
+            }
+            if o.deceleration.is_some_and(|v| !v.is_finite() || v <= 0.0)
+                || o.acceleration.is_some_and(|v| !v.is_finite() || v <= 0.0)
+                || o.tyre_diameter_meters
+                    .is_some_and(|v| !v.is_finite() || v <= 0.0)
+                || o.cornering_brake_force_factor
+                    .is_some_and(|v| !v.is_finite() || v <= 0.0)
+            {
+                return Err(format!(
+                    "AiParams.CarSpecificOverrides[{model}]: physics rates and tyre diameter must be > 0"
+                ));
+            }
         }
         Ok(())
     }
